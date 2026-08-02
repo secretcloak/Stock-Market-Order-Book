@@ -1,0 +1,404 @@
+// interactive.cpp
+//
+// A terminal front-end for the order book: type orders in, watch the book
+// update live, the way a real exchange's depth-of-market screen would.
+// Runs on either engine -- FastOrderBook by default, or the simpler
+// std::map-based OrderBook via --classic. Both are driven through the same
+// runSession<Engine>() template, so there's exactly one copy of the command
+// loop, instantiated twice at compile time -- no virtual dispatch, no
+// runtime branching per command, and no duplicated logic to keep in sync.
+//
+// Usage:
+//   ./orderbook_cli [--classic|--fast] [SYMBOL]
+//
+// Commands (also shown by typing 'help' inside the program):
+//   buy <price> <qty>     limit buy,   e.g. buy 100.50 25
+//   sell <price> <qty>    limit sell,  e.g. sell 101.00 10
+//   market buy <qty>      market buy,  e.g. market buy 15
+//   market sell <qty>     market sell, e.g. market sell 15
+//   cancel <id>           cancel a resting order by id
+//   book [depth]          redraw the book (default depth 8)
+//   trades [n]            show the last n trades (default 10)
+//   help                  show the command list
+//   quit / exit           leave
+
+#include "fast_order_book.h"
+#include "order_book.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <iomanip>
+#include <iostream>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#if defined(_WIN32)
+#include <io.h>
+#define ORDERBOOK_ISATTY _isatty
+#define ORDERBOOK_FILENO _fileno
+#else
+#include <unistd.h>
+#define ORDERBOOK_ISATTY isatty
+#define ORDERBOOK_FILENO fileno
+#endif
+
+using namespace orderbook;
+
+namespace {
+
+namespace Ansi {
+constexpr const char* Reset     = "\033[0m";
+constexpr const char* Bold      = "\033[1m";
+constexpr const char* Dim       = "\033[2m";
+constexpr const char* Green     = "\033[32m";
+constexpr const char* BoldGreen = "\033[1;32m";
+constexpr const char* Red       = "\033[31m";
+constexpr const char* BoldRed   = "\033[1;31m";
+constexpr const char* Yellow    = "\033[33m";
+} // namespace Ansi
+
+bool colorEnabled() {
+    if (std::getenv("NO_COLOR") != nullptr) return false;
+    return ORDERBOOK_ISATTY(ORDERBOOK_FILENO(stdout)) != 0;
+}
+
+std::string wrap(const std::string& text, const char* code, bool enabled) {
+    if (!enabled) return text;
+    return std::string(code) + text + Ansi::Reset;
+}
+
+template <typename T>
+std::string field(const T& value, int width) {
+    std::ostringstream oss;
+    oss << std::right << std::setw(width) << value;
+    return oss.str();
+}
+
+std::string priceField(Price ticks, int width) {
+    std::ostringstream oss;
+    oss << std::right << std::setw(width) << std::fixed << std::setprecision(2) << (ticks / 100.0);
+    return oss.str();
+}
+
+std::string toLower(std::string s) {
+    for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::optional<Price> parsePrice(const std::string& s) {
+    if (s.empty()) return std::nullopt;
+
+    auto dot = s.find('.');
+    std::string intPart  = (dot == std::string::npos) ? s : s.substr(0, dot);
+    std::string fracPart = (dot == std::string::npos) ? "" : s.substr(dot + 1);
+
+    if (fracPart.size() > 2) fracPart.resize(2);
+    while (fracPart.size() < 2) fracPart.push_back('0');
+
+    auto isDigits = [](const std::string& t) {
+        return !t.empty() && std::all_of(t.begin(), t.end(), [](unsigned char c) { return std::isdigit(c); });
+    };
+    if (!isDigits(intPart) || !std::all_of(fracPart.begin(), fracPart.end(), [](unsigned char c) { return std::isdigit(c); })) {
+        return std::nullopt;
+    }
+
+    try {
+        Price whole = std::stoll(intPart);
+        Price cents = fracPart.empty() ? 0 : std::stoll(fracPart);
+        return whole * 100 + cents;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+std::optional<Quantity> parseQuantity(const std::string& s) {
+    if (s.empty() || !std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c); })) {
+        return std::nullopt;
+    }
+    try {
+        return static_cast<Quantity>(std::stoull(s));
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+// Empty input means "not specified" -> defaults to GoodTillCancel (the
+// existing/original behavior). Anything present but unrecognized is a
+// parse failure, same as a bad price or quantity would be.
+std::optional<TimeInForce> parseTif(const std::string& s) {
+    if (s.empty()) return TimeInForce::GoodTillCancel;
+    std::string lower = toLower(s);
+    if (lower == "gtc") return TimeInForce::GoodTillCancel;
+    if (lower == "fak" || lower == "ioc") return TimeInForce::FillAndKill;
+    if (lower == "fok") return TimeInForce::FillOrKill;
+    if (lower == "gfd") return TimeInForce::GoodForDay;
+    return std::nullopt;
+}
+
+const char* tifName(TimeInForce tif) {
+    switch (tif) {
+        case TimeInForce::GoodTillCancel: return "gtc";
+        case TimeInForce::FillAndKill:    return "fak";
+        case TimeInForce::FillOrKill:     return "fok";
+        case TimeInForce::GoodForDay:     return "gfd";
+    }
+    return "?";
+}
+
+// Works for both OrderBook and FastOrderBook: both expose askLevels/
+// bidLevels/spread/symbol with matching signatures, so this one template
+// covers both without either engine knowing the other exists.
+template <typename Engine>
+void printBook(const Engine& book, size_t depth, bool useColor) {
+    auto asks = book.askLevels(depth);
+    auto bids = book.bidLevels(depth);
+
+    std::cout << "\n" << wrap("===== " + book.symbol() + " =====", Ansi::Bold, useColor) << "\n";
+    std::cout << field("BID QTY", 10) << field("PRICE", 12) << field("ASK QTY", 10) << "\n";
+
+    for (size_t i = asks.size(); i-- > 0;) {
+        const auto& lvl = asks[i];
+        const char* code = (i == 0) ? Ansi::BoldRed : Ansi::Red;
+        std::cout << field("", 10)
+                   << wrap(priceField(lvl.price, 12), code, useColor)
+                   << wrap(field(lvl.totalQuantity, 10), code, useColor) << "\n";
+    }
+
+    if (auto s = book.spread()) {
+        std::ostringstream oss;
+        oss << "--- spread " << std::fixed << std::setprecision(2) << (*s / 100.0) << " ---";
+        std::cout << wrap(oss.str(), Ansi::Dim, useColor) << "\n";
+    } else {
+        std::cout << wrap(std::string(25, '-'), Ansi::Dim, useColor) << "\n";
+    }
+
+    for (size_t i = 0; i < bids.size(); ++i) {
+        const auto& lvl = bids[i];
+        const char* code = (i == 0) ? Ansi::BoldGreen : Ansi::Green;
+        std::cout << wrap(field(lvl.totalQuantity, 10), code, useColor)
+                   << wrap(priceField(lvl.price, 12), code, useColor)
+                   << field("", 10) << "\n";
+    }
+
+    if (asks.empty() && bids.empty()) {
+        std::cout << "(book is empty)\n";
+    }
+}
+
+void printTrade(const Trade& t, bool useColor) {
+    std::ostringstream oss;
+    oss << "  trade  #" << t.restingOrderId << " x #" << t.incomingOrderId
+        << "   qty=" << t.quantity
+        << "   price=" << std::fixed << std::setprecision(2) << (t.price / 100.0);
+    std::cout << wrap(oss.str(), Ansi::Yellow, useColor) << "\n";
+}
+
+void printHelp() {
+    std::cout <<
+        "Commands:\n"
+        "  buy <price> <qty> [tif]   limit buy,   e.g. buy 100.50 25 fok\n"
+        "  sell <price> <qty> [tif]  limit sell,  e.g. sell 101.00 10 fak\n"
+        "     tif is gtc (default, rests until filled/canceled), fak/ioc\n"
+        "     (fill what's available now, drop the rest), fok (fill the\n"
+        "     whole order right now or reject it entirely -- never partial),\n"
+        "     or gfd (rests like gtc, but pruned by 'advanceday')\n"
+        "  market buy <qty>      market buy,  e.g. market buy 15\n"
+        "  market sell <qty>     market sell, e.g. market sell 15\n"
+        "  cancel <id>           cancel a resting order by id\n"
+        "  advanceday             end the trading day -- cancels every\n"
+        "                          still-resting gfd order\n"
+        "  book [depth]          redraw the book (default depth 8)\n"
+        "  trades [n]            show the last n trades (default 10)\n"
+        "  help                  show this message\n"
+        "  quit / exit           leave\n";
+}
+
+// The whole interactive command loop, generic over the engine type. Neither
+// OrderBook nor FastOrderBook needs to know this function -- or the other
+// engine -- exists; this just needs both to expose the same method names.
+// Instantiated once per engine type at compile time, so there's no vtable
+// and no per-command branch on "which engine am I talking to".
+template <typename Engine>
+void runSession(Engine& book, bool useColor) {
+    std::vector<Trade> tape;
+    OrderId nextId = 1;
+    const size_t defaultDepth = 8;
+
+    printHelp();
+    printBook(book, defaultDepth, useColor);
+
+    std::string line;
+    while (true) {
+        std::cout << "\n> " << std::flush;
+        if (!std::getline(std::cin, line)) break;
+
+        std::istringstream iss(line);
+        std::string cmd;
+        iss >> cmd;
+        cmd = toLower(cmd);
+        if (cmd.empty()) continue;
+
+        try {
+            if (cmd == "quit" || cmd == "exit") {
+                break;
+            } else if (cmd == "help") {
+                printHelp();
+            } else if (cmd == "book") {
+                size_t depth = defaultDepth, requested;
+                if (iss >> requested && requested > 0) depth = requested;
+                printBook(book, depth, useColor);
+            } else if (cmd == "trades") {
+                size_t n = 10, requested;
+                if (iss >> requested && requested > 0) n = requested;
+                if (tape.empty()) {
+                    std::cout << "(no trades yet)\n";
+                } else {
+                    size_t start = (tape.size() > n) ? tape.size() - n : 0;
+                    for (size_t i = start; i < tape.size(); ++i) printTrade(tape[i], useColor);
+                }
+            } else if (cmd == "cancel") {
+                OrderId id;
+                if (!(iss >> id)) {
+                    std::cout << "usage: cancel <id>\n";
+                    continue;
+                }
+                if (book.cancelOrder(id)) {
+                    std::cout << "canceled order #" << id << "\n";
+                    printBook(book, defaultDepth, useColor);
+                } else {
+                    std::cout << "no resting order #" << id << " (already filled, canceled, or never existed)\n";
+                }
+            } else if (cmd == "advanceday") {
+                size_t pruned = book.advanceToNextDay();
+                std::cout << "day " << (book.currentDay() - 1) << " ended, day " << book.currentDay()
+                          << " begins -- " << pruned << " gfd order(s) pruned\n";
+                if (pruned > 0) printBook(book, defaultDepth, useColor);
+            } else if (cmd == "market") {
+                std::string sideStr, qtyStr;
+                iss >> sideStr >> qtyStr;
+                sideStr = toLower(sideStr);
+                auto qty = parseQuantity(qtyStr);
+
+                if ((sideStr != "buy" && sideStr != "sell") || !qty || *qty == 0) {
+                    std::cout << "usage: market buy|sell <qty>,  e.g. market buy 15\n";
+                    continue;
+                }
+
+                Side side = (sideStr == "buy") ? Side::Buy : Side::Sell;
+                OrderId id = nextId++;
+                auto trades = book.addMarketOrder(id, side, *qty);
+
+                std::cout << "order #" << id << "  market " << sideStr << " " << *qty << "\n";
+                Quantity filled = 0;
+                for (auto& t : trades) { printTrade(t, useColor); tape.push_back(t); filled += t.quantity; }
+                if (filled < *qty) {
+                    std::cout << "  filled " << filled << " of " << *qty
+                              << "; remaining " << (*qty - filled) << " could not be filled and was dropped\n";
+                } else {
+                    std::cout << "  fully filled\n";
+                }
+                printBook(book, defaultDepth, useColor);
+            } else if (cmd == "buy" || cmd == "sell") {
+                std::string priceStr, qtyStr, tifStr;
+                iss >> priceStr >> qtyStr >> tifStr;
+                auto price = parsePrice(priceStr);
+                auto qty = parseQuantity(qtyStr);
+                auto tif = parseTif(tifStr);
+
+                if (!price || !qty || *qty == 0 || !tif) {
+                    std::cout << "usage: " << cmd << " <price> <qty> [gtc|fak|fok],  e.g. " << cmd << " 100.50 25 fok\n";
+                    continue;
+                }
+
+                Side side = (cmd == "buy") ? Side::Buy : Side::Sell;
+                OrderId id = nextId++;
+                auto trades = book.addLimitOrder(id, side, *price, *qty, *tif);
+
+                std::cout << "order #" << id << "  " << cmd << " " << *qty << " @ "
+                          << std::fixed << std::setprecision(2) << (*price / 100.0)
+                          << "  [" << tifName(*tif) << "]\n";
+
+                Quantity filled = 0;
+                for (auto& t : trades) { printTrade(t, useColor); tape.push_back(t); filled += t.quantity; }
+
+                if (*tif == TimeInForce::FillOrKill) {
+                    // FillOrKill either fully fills or never touches the book at
+                    // all -- an empty trades list here specifically means rejected,
+                    // not "matched zero of several attempted fills".
+                    if (trades.empty()) {
+                        std::cout << "  rejected -- not enough liquidity to fill all " << *qty << " immediately\n";
+                    } else {
+                        std::cout << "  fully filled\n";
+                    }
+                } else if (*tif == TimeInForce::FillAndKill) {
+                    if (filled == 0) {
+                        std::cout << "  no match -- nothing to fill, order dropped\n";
+                    } else if (filled < *qty) {
+                        std::cout << "  " << filled << " filled, " << (*qty - filled) << " dropped (not resting)\n";
+                    } else {
+                        std::cout << "  fully filled\n";
+                    }
+                } else {
+                    if (filled == 0) {
+                        std::cout << "  no match -- resting in the book\n";
+                    } else if (filled < *qty) {
+                        std::cout << "  " << filled << " filled, " << (*qty - filled) << " resting in the book\n";
+                    } else {
+                        std::cout << "  fully filled\n";
+                    }
+                }
+                printBook(book, defaultDepth, useColor);
+            } else {
+                std::cout << "unknown command '" << cmd << "' -- type 'help' for the list\n";
+            }
+        } catch (const std::out_of_range& e) {
+            // Only the bounded fast engine can throw this (price or id
+            // outside its configured range) -- OrderBook never does.
+            std::cout << "rejected: " << e.what() << "\n";
+        } catch (const std::invalid_argument& e) {
+            std::cout << "rejected: " << e.what() << "\n";
+        }
+    }
+
+    std::cout << "\ngoodbye\n";
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    std::string symbol = "DEMO";
+    bool useFast = true;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--classic") useFast = false;
+        else if (arg == "--fast") useFast = true;
+        else symbol = arg;
+    }
+
+    const bool useColor = colorEnabled();
+
+    if (useFast) {
+        constexpr Price minPrice = 1;       // $0.01
+        constexpr Price maxPrice = 1000000; // $9,999.99 -- see fast_order_book.h for why this is bounded
+        FastOrderBook book(symbol, minPrice, maxPrice, /*expectedOrders=*/8192, /*maxOrderId=*/1000000);
+        std::cout << wrap("Interactive Order Book -- " + symbol
+                           + "  [fast engine: array ladder + pooled orders, prices $0.01-$9,999.99]",
+                           Ansi::Bold, useColor) << "\n";
+        std::cout << "(run with --classic for the unbounded std::map reference engine)\n";
+        runSession(book, useColor);
+    } else {
+        OrderBook book(symbol);
+        std::cout << wrap("Interactive Order Book -- " + symbol + "  [classic engine: std::map, any price]",
+                           Ansi::Bold, useColor) << "\n";
+        std::cout << "(run with --fast, the default, for the array/pool-based engine)\n";
+        runSession(book, useColor);
+    }
+
+    return 0;
+}
