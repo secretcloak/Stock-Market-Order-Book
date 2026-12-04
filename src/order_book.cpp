@@ -1,9 +1,8 @@
-#include "order_book.h"
+#include "orderbook/order_book.h"
 
 #include <algorithm>   // std::min
-#include <iomanip>     // std::setw, std::setprecision, std::fixed
 #include <iterator>    // std::prev
-#include <ostream>     // std::ostream
+#include <stdexcept>   // std::invalid_argument
 #include <utility>     // std::move
 
 namespace orderbook {
@@ -74,7 +73,20 @@ std::vector<Trade> OrderBook::match(Order& incoming) {
     return trades;
 }
 
+void OrderBook::validateNewOrder(OrderId id, Quantity quantity) const {
+    if (quantity == 0) {
+        throw std::invalid_argument("OrderBook: order quantity must be greater than zero");
+    }
+    if (orderLocations_.count(id) != 0) {
+        // Accepting it would overwrite the id -> location entry and leave the
+        // original order stranded in the book: still matchable, never cancelable.
+        throw std::invalid_argument("OrderBook: order id already resting");
+    }
+}
+
 std::vector<Trade> OrderBook::addLimitOrder(OrderId id, Side side, Price price, Quantity quantity, TimeInForce tif) {
+    validateNewOrder(id, quantity);
+
     if (tif == TimeInForce::FillOrKill && !canFullyFill(side, price, quantity)) {
         return {}; // rejected outright -- book is untouched, no partial fill
     }
@@ -97,7 +109,7 @@ std::vector<Trade> OrderBook::addLimitOrder(OrderId id, Side side, Price price, 
         }
         orderLocations_[id] = OrderLocation{side, price, it};
         if (tif == TimeInForce::GoodForDay) {
-            goodForDayOrders_.push_back(id);
+            goodForDayOrders_.push_back(GoodForDayEntry{id, order.sequence});
         }
     }
 
@@ -105,6 +117,7 @@ std::vector<Trade> OrderBook::addLimitOrder(OrderId id, Side side, Price price, 
 }
 
 std::vector<Trade> OrderBook::addMarketOrder(OrderId id, Side side, Quantity quantity) {
+    validateNewOrder(id, quantity);
     Order order{id, side, OrderType::Market, TimeInForce::FillAndKill, 0, quantity, ++nextSequence_};
     return match(order); // unmatched remainder is dropped, never rests
 }
@@ -151,10 +164,15 @@ bool OrderBook::reduceOrder(OrderId id, Quantity newQuantity) {
 
 size_t OrderBook::advanceToNextDay() {
     size_t pruned = 0;
-    for (OrderId id : goodForDayOrders_) {
-        if (cancelOrder(id)) { // no-op (returns false) if already filled/canceled earlier
-            ++pruned;
+    for (const GoodForDayEntry& entry : goodForDayOrders_) {
+        // Skip entries whose order already filled/canceled, including the
+        // case where the id has since been reused by a newer order.
+        auto locIt = orderLocations_.find(entry.id);
+        if (locIt == orderLocations_.end() || locIt->second.it->sequence != entry.sequence) {
+            continue;
         }
+        cancelOrder(entry.id);
+        ++pruned;
     }
     goodForDayOrders_.clear();
     ++currentDay_;
@@ -222,35 +240,6 @@ bool OrderBook::canFullyFill(Side side, Price price, Quantity quantity) const {
         }
     }
     return false;
-}
-
-void OrderBook::print(std::ostream& os, size_t depth) const {
-    auto asks = askLevels(depth);
-    auto bids = bidLevels(depth);
-
-    os << "\n===== " << symbol_ << " =====\n";
-    os << std::right
-       << std::setw(10) << "BID QTY"
-       << std::setw(12) << "PRICE"
-       << std::setw(10) << "ASK QTY" << "\n";
-
-    for (auto it = asks.rbegin(); it != asks.rend(); ++it) {
-        os << std::setw(10) << ""
-           << std::setw(12) << std::fixed << std::setprecision(2) << (it->price / 100.0)
-           << std::setw(10) << it->totalQuantity << "\n";
-    }
-
-    if (auto s = spread()) {
-        os << "--- spread " << std::fixed << std::setprecision(2) << (*s / 100.0) << " ---\n";
-    } else {
-        os << "-------------------------\n";
-    }
-
-    for (const auto& lvl : bids) {
-        os << std::setw(10) << lvl.totalQuantity
-           << std::setw(12) << std::fixed << std::setprecision(2) << (lvl.price / 100.0)
-           << std::setw(10) << "" << "\n";
-    }
 }
 
 } // namespace orderbook
