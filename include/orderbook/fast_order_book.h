@@ -25,7 +25,7 @@
 // there. The win is insert/cancel/match throughput: no heap allocation, no
 // tree rebalancing, and a contiguous, cache-friendly memory layout instead of
 // pointer-chasing through scattered tree/list nodes. See the .cpp for the
-// implementation notes and BENCHMARKS.md-style numbers in the repo root.
+// implementation notes.
 //
 // Concurrency: this class is NOT thread-safe. It is meant to be owned and
 // mutated by exactly one thread (the common real-world design: one matching
@@ -35,7 +35,7 @@
 // published touch price lives in its own cache-line-padded atomics with
 // acquire/release ordering. Nothing else on this class gets that guarantee.
 
-#include "order_book.h"
+#include "orderbook/order_book.h"
 
 #include <atomic>
 #include <cstdint>
@@ -66,7 +66,10 @@ public:
     // Treat it the way you'd treat an iterator: don't hold it past the next
     // mutating call.
     // Same semantics as OrderBook::addLimitOrder -- see order_book.h for the
-    // tif contract. FillOrKill's feasibility check reads levels_[i].totalQty
+    // tif contract and validation (std::invalid_argument for a zero quantity
+    // or an id that is already resting). Additionally throws
+    // std::out_of_range if price is outside [minPrice, maxPrice) or
+    // id >= maxOrderId. FillOrKill's feasibility check reads levels_[i].totalQty
     // directly (already cached per level), so it's O(1) per level instead of
     // walking each level's order list the way the reference engine has to.
     [[nodiscard]] std::span<const Trade> addLimitOrder(OrderId id, Side side, Price price, Quantity quantity,
@@ -149,9 +152,13 @@ private:
     Sequence nextSequence_ = 0;
     size_t   currentDay_ = 0;
 
-    // Same bounded-staleness tracking approach as OrderBook -- see its
-    // comment on the equivalent member.
-    std::vector<OrderId> goodForDayOrders_;
+    // Same bounded-staleness, sequence-checked tracking as OrderBook -- see
+    // its comment on the equivalent member.
+    struct GoodForDayEntry {
+        OrderId  id;
+        Sequence sequence;
+    };
+    std::vector<GoodForDayEntry> goodForDayOrders_;
 
     // Best-effort cached "last known best" index per side. Verified with a
     // single bit test before use; only falls back to a full bitmap scan when
@@ -185,6 +192,7 @@ private:
     void publishTouch();
 
     bool canFullyFill(Side side, Price price, Quantity quantity) const;
+    void validateNewOrder(OrderId id, Quantity quantity, const char* where) const;
 };
 
 } // namespace orderbook

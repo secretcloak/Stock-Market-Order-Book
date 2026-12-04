@@ -1,8 +1,8 @@
 #pragma once
 
 #include <cstdint>
+#include <cstddef>
 #include <functional>
-#include <iosfwd>
 #include <list>
 #include <map>
 #include <optional>
@@ -75,11 +75,16 @@ public:
     // on tif: GoodTillCancel (default) rests it, FillAndKill drops it, and
     // FillOrKill either fills the whole thing right now or touches the book
     // not at all (checked up front, before any matching happens).
+    //
+    // Throws std::invalid_argument (book untouched) if quantity is 0 or if
+    // an order with this id is currently resting. An id may be reused once
+    // its previous order has fully filled or been canceled.
     std::vector<Trade> addLimitOrder(OrderId id, Side side, Price price, Quantity quantity,
                                       TimeInForce tif = TimeInForce::GoodTillCancel);
 
     // Adds a market order. It matches immediately at whatever prices are
     // available; any unfilled remainder is discarded rather than resting.
+    // Same validation (and exceptions) as addLimitOrder.
     std::vector<Trade> addMarketOrder(OrderId id, Side side, Quantity quantity);
 
     // Cancels a resting order. Returns false if the id is unknown.
@@ -108,8 +113,6 @@ public:
     size_t orderCount() const { return orderLocations_.size(); }
     const std::string& symbol() const { return symbol_; }
 
-    void print(std::ostream& os, size_t depth = 10) const;
-
 private:
     struct OrderLocation {
         Side side;
@@ -127,12 +130,19 @@ private:
     Sequence    nextSequence_ = 0;
     size_t      currentDay_ = 0;
 
-    // Ids of currently-resting GoodForDay orders. May contain stale entries
-    // for orders that were already filled/canceled through the normal path
-    // before day-end -- advanceToNextDay() harmlessly no-ops on those (this
-    // list is bounded by one day's worth of GFD orders, not the whole
-    // session, since it's fully drained on every call).
-    std::vector<OrderId> goodForDayOrders_;
+    // GoodForDay orders entered since the last day-end. May contain stale
+    // entries for orders that were already filled/canceled before day-end.
+    // Each entry carries the order's sequence number, so a stale entry can
+    // never cancel a *different* order that later reused the same id --
+    // advanceToNextDay() only cancels when both id and sequence still match.
+    // Bounded by one day's worth of GFD orders: fully drained on every call.
+    struct GoodForDayEntry {
+        OrderId  id;
+        Sequence sequence;
+    };
+    std::vector<GoodForDayEntry> goodForDayOrders_;
+
+    void validateNewOrder(OrderId id, Quantity quantity) const;
 
     std::vector<Trade> match(Order& incoming);
 

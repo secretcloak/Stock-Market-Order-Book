@@ -4,14 +4,24 @@
 // every single operation it compares trades, best bid/ask, and full book
 // depth between the two. Any divergence is a real bug -- there's no
 // approximation here, the two engines are specified to behave identically.
+//
+// Besides well-formed orders it deliberately sends invalid ones (an id that
+// is still resting, a zero quantity) and reuses ids of orders that already
+// filled or were canceled: both engines must accept or reject exactly the
+// same orders, and a rejected order must leave both books untouched.
+//
+// Usage: differential_test [numSeeds] [opsPerSeed]   (defaults: 5000 800)
 
-#include "fast_order_book.h"
-#include "order_book.h"
+#include "orderbook/fast_order_book.h"
+#include "orderbook/order_book.h"
 
 #include <cstdint>
 #include <iostream>
+#include <optional>
 #include <random>
 #include <span>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 using namespace orderbook;
@@ -28,7 +38,7 @@ struct Op {
     TimeInForce tif = TimeInForce::GoodTillCancel;
 };
 
-Op generateOp(std::mt19937_64& rng, OrderId& nextId, std::vector<OrderId>& issuedLimitIds, Price minP, Price maxP) {
+Op generateBaseOp(std::mt19937_64& rng, OrderId& nextId, std::vector<OrderId>& issuedLimitIds, Price minP, Price maxP) {
     std::uniform_int_distribution<int> kindDist(0, 99);
     std::uniform_int_distribution<long long> priceDist(minP, maxP - 1);
     std::uniform_int_distribution<unsigned long long> qtyDist(1, 50);
@@ -110,7 +120,49 @@ Op generateOp(std::mt19937_64& rng, OrderId& nextId, std::vector<OrderId>& issue
     return Op{OpKind::AdvanceDay, 0, 0, 0};
 }
 
-bool tradesMatch(const std::vector<Trade>& a, std::span<const Trade> b) {
+// Wraps generateBaseOp with the adversarial cases: ~6% of new orders reuse
+// an earlier id (which is rejected if that order is still resting, accepted
+// if it has gone), ~1% carry a zero quantity (always rejected).
+Op generateOp(std::mt19937_64& rng, OrderId& nextId, std::vector<OrderId>& issuedLimitIds, Price minP, Price maxP) {
+    Op op = generateBaseOp(rng, nextId, issuedLimitIds, minP, maxP);
+    const bool isNewOrder = op.kind == OpKind::LimitBuy || op.kind == OpKind::LimitSell ||
+                            op.kind == OpKind::MarketBuy || op.kind == OpKind::MarketSell;
+    if (!isNewOrder) return op;
+
+    std::uniform_int_distribution<int> pct(0, 99);
+    if (pct(rng) < 6 && issuedLimitIds.size() > 1) {
+        std::uniform_int_distribution<size_t> pick(0, issuedLimitIds.size() - 2); // not the one just issued
+        op.id = issuedLimitIds[pick(rng)];
+    }
+    if (pct(rng) < 1) {
+        op.qty = 0;
+    }
+    return op;
+}
+
+// Result of submitting a new order: the trades, or nullopt if the engine
+// rejected it with std::invalid_argument.
+using Submission = std::optional<std::vector<Trade>>;
+
+template <typename Fn>
+Submission submit(Fn&& fn) {
+    try {
+        auto trades = fn();
+        return std::vector<Trade>(trades.begin(), trades.end());
+    } catch (const std::invalid_argument&) {
+        return std::nullopt;
+    }
+}
+
+bool tradesMatch(const Submission& ra, const Submission& rb) {
+    if (ra.has_value() != rb.has_value()) {
+        std::cerr << "accept/reject mismatch (reference " << (ra ? "accepted" : "rejected") << ", fast "
+                  << (rb ? "accepted" : "rejected") << ")\n";
+        return false;
+    }
+    if (!ra) return true; // both rejected
+    const auto& a = *ra;
+    const auto& b = *rb;
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); ++i) {
         if (a[i].restingOrderId != b[i].restingOrderId) return false;
@@ -167,26 +219,26 @@ bool compareState(const OrderBook& ref, const FastOrderBook& fast, uint64_t seed
 bool applyAndCompare(OrderBook& ref, FastOrderBook& fast, const Op& op, uint64_t seed, int opIndex) {
     switch (op.kind) {
         case OpKind::LimitBuy: {
-            auto rt = ref.addLimitOrder(op.id, Side::Buy, op.price, op.qty, op.tif);
-            auto ft = fast.addLimitOrder(op.id, Side::Buy, op.price, op.qty, op.tif);
+            auto rt = submit([&] { return ref.addLimitOrder(op.id, Side::Buy, op.price, op.qty, op.tif); });
+            auto ft = submit([&] { return fast.addLimitOrder(op.id, Side::Buy, op.price, op.qty, op.tif); });
             if (!tradesMatch(rt, ft)) { std::cerr << "trade mismatch\n"; dumpOp(op); return false; }
             break;
         }
         case OpKind::LimitSell: {
-            auto rt = ref.addLimitOrder(op.id, Side::Sell, op.price, op.qty, op.tif);
-            auto ft = fast.addLimitOrder(op.id, Side::Sell, op.price, op.qty, op.tif);
+            auto rt = submit([&] { return ref.addLimitOrder(op.id, Side::Sell, op.price, op.qty, op.tif); });
+            auto ft = submit([&] { return fast.addLimitOrder(op.id, Side::Sell, op.price, op.qty, op.tif); });
             if (!tradesMatch(rt, ft)) { std::cerr << "trade mismatch\n"; dumpOp(op); return false; }
             break;
         }
         case OpKind::MarketBuy: {
-            auto rt = ref.addMarketOrder(op.id, Side::Buy, op.qty);
-            auto ft = fast.addMarketOrder(op.id, Side::Buy, op.qty);
+            auto rt = submit([&] { return ref.addMarketOrder(op.id, Side::Buy, op.qty); });
+            auto ft = submit([&] { return fast.addMarketOrder(op.id, Side::Buy, op.qty); });
             if (!tradesMatch(rt, ft)) { std::cerr << "trade mismatch\n"; dumpOp(op); return false; }
             break;
         }
         case OpKind::MarketSell: {
-            auto rt = ref.addMarketOrder(op.id, Side::Sell, op.qty);
-            auto ft = fast.addMarketOrder(op.id, Side::Sell, op.qty);
+            auto rt = submit([&] { return ref.addMarketOrder(op.id, Side::Sell, op.qty); });
+            auto ft = submit([&] { return fast.addMarketOrder(op.id, Side::Sell, op.qty); });
             if (!tradesMatch(rt, ft)) { std::cerr << "trade mismatch\n"; dumpOp(op); return false; }
             break;
         }
@@ -222,9 +274,9 @@ bool applyAndCompare(OrderBook& ref, FastOrderBook& fast, const Op& op, uint64_t
 
 } // namespace
 
-int main() {
-    constexpr int numSeeds   = 5000;
-    constexpr int opsPerSeed = 800;
+int main(int argc, char** argv) {
+    const int numSeeds   = argc > 1 ? std::stoi(argv[1]) : 5000;
+    const int opsPerSeed = argc > 2 ? std::stoi(argv[2]) : 800;
     constexpr Price minP = 0;
     constexpr Price maxP = 20000;
 
