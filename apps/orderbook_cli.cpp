@@ -1,4 +1,4 @@
-// interactive.cpp
+// orderbook_cli.cpp
 //
 // A terminal front-end for the order book: type orders in, watch the book
 // update live, the way a real exchange's depth-of-market screen would.
@@ -9,21 +9,24 @@
 // runtime branching per command, and no duplicated logic to keep in sync.
 //
 // Usage:
-//   ./orderbook_cli [--classic|--fast] [SYMBOL]
+//   orderbook_cli [--classic|--fast] [SYMBOL]
 //
 // Commands (also shown by typing 'help' inside the program):
-//   buy <price> <qty>     limit buy,   e.g. buy 100.50 25
-//   sell <price> <qty>    limit sell,  e.g. sell 101.00 10
-//   market buy <qty>      market buy,  e.g. market buy 15
-//   market sell <qty>     market sell, e.g. market sell 15
-//   cancel <id>           cancel a resting order by id
-//   book [depth]          redraw the book (default depth 8)
-//   trades [n]            show the last n trades (default 10)
-//   help                  show the command list
-//   quit / exit           leave
+//   buy <price> <qty> [tif]   limit buy,   e.g. buy 100.50 25
+//   sell <price> <qty> [tif]  limit sell,  e.g. sell 101.00 10 fok
+//                             tif = gtc (default) | fak/ioc | fok | gfd
+//   market buy <qty>          market buy,  e.g. market buy 15
+//   market sell <qty>         market sell, e.g. market sell 15
+//   cancel <id>               cancel a resting order by id
+//   reduce <id> <qty>         shrink a resting order to <qty>, keeping its queue priority
+//   advanceday                end the trading day (prunes gfd orders)
+//   book [depth]              redraw the book (default depth 8)
+//   trades [n]                show the last n trades (default 10)
+//   help                      show the command list
+//   quit / exit               leave
 
-#include "fast_order_book.h"
-#include "order_book.h"
+#include "orderbook/fast_order_book.h"
+#include "orderbook/order_book.h"
 
 #include <algorithm>
 #include <cctype>
@@ -31,6 +34,7 @@
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -39,6 +43,13 @@
 
 #if defined(_WIN32)
 #include <io.h>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #define ORDERBOOK_ISATTY _isatty
 #define ORDERBOOK_FILENO _fileno
 #else
@@ -64,7 +75,17 @@ constexpr const char* Yellow    = "\033[33m";
 
 bool colorEnabled() {
     if (std::getenv("NO_COLOR") != nullptr) return false;
-    return ORDERBOOK_ISATTY(ORDERBOOK_FILENO(stdout)) != 0;
+    if (ORDERBOOK_ISATTY(ORDERBOOK_FILENO(stdout)) == 0) return false;
+#if defined(_WIN32)
+    // Windows consoles only interpret ANSI colour codes once virtual-terminal
+    // processing is switched on; if that fails, fall back to plain text
+    // rather than printing raw escape sequences.
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD mode = 0;
+    if (out == INVALID_HANDLE_VALUE || !GetConsoleMode(out, &mode)) return false;
+    if (!SetConsoleMode(out, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING)) return false;
+#endif
+    return true;
 }
 
 std::string wrap(const std::string& text, const char* code, bool enabled) {
@@ -90,6 +111,9 @@ std::string toLower(std::string s) {
     return s;
 }
 
+// Parses a dollar amount like "100", "100.5" or "100.50" into integer
+// cents. Rejects (rather than silently truncating) anything finer than one
+// cent, and anything too large to represent.
 std::optional<Price> parsePrice(const std::string& s) {
     if (s.empty()) return std::nullopt;
 
@@ -97,19 +121,17 @@ std::optional<Price> parsePrice(const std::string& s) {
     std::string intPart  = (dot == std::string::npos) ? s : s.substr(0, dot);
     std::string fracPart = (dot == std::string::npos) ? "" : s.substr(dot + 1);
 
-    if (fracPart.size() > 2) fracPart.resize(2);
+    auto allDigits = [](const std::string& t) {
+        return std::all_of(t.begin(), t.end(), [](unsigned char c) { return std::isdigit(c) != 0; });
+    };
+    if (intPart.empty() || !allDigits(intPart) || !allDigits(fracPart)) return std::nullopt;
+    if (fracPart.size() > 2) return std::nullopt; // sub-cent precision: not a valid tick
     while (fracPart.size() < 2) fracPart.push_back('0');
 
-    auto isDigits = [](const std::string& t) {
-        return !t.empty() && std::all_of(t.begin(), t.end(), [](unsigned char c) { return std::isdigit(c); });
-    };
-    if (!isDigits(intPart) || !std::all_of(fracPart.begin(), fracPart.end(), [](unsigned char c) { return std::isdigit(c); })) {
-        return std::nullopt;
-    }
-
     try {
-        Price whole = std::stoll(intPart);
-        Price cents = fracPart.empty() ? 0 : std::stoll(fracPart);
+        const Price whole = std::stoll(intPart);
+        const Price cents = std::stoll(fracPart);
+        if (whole > (std::numeric_limits<Price>::max() - cents) / 100) return std::nullopt;
         return whole * 100 + cents;
     } catch (...) {
         return std::nullopt;
@@ -210,8 +232,10 @@ void printHelp() {
         "  market buy <qty>      market buy,  e.g. market buy 15\n"
         "  market sell <qty>     market sell, e.g. market sell 15\n"
         "  cancel <id>           cancel a resting order by id\n"
-        "  advanceday             end the trading day -- cancels every\n"
-        "                          still-resting gfd order\n"
+        "  reduce <id> <qty>     shrink a resting order to <qty> (keeps its\n"
+        "                        place in the queue)\n"
+        "  advanceday            end the trading day -- cancels every\n"
+        "                        still-resting gfd order\n"
         "  book [depth]          redraw the book (default depth 8)\n"
         "  trades [n]            show the last n trades (default 10)\n"
         "  help                  show this message\n"
@@ -273,6 +297,25 @@ void runSession(Engine& book, bool useColor) {
                 } else {
                     std::cout << "no resting order #" << id << " (already filled, canceled, or never existed)\n";
                 }
+            } else if (cmd == "reduce") {
+                OrderId id;
+                std::string qtyStr;
+                if (!(iss >> id >> qtyStr)) {
+                    std::cout << "usage: reduce <id> <qty>\n";
+                    continue;
+                }
+                auto qty = parseQuantity(qtyStr);
+                if (!qty) {
+                    std::cout << "usage: reduce <id> <qty>\n";
+                    continue;
+                }
+                if (book.reduceOrder(id, *qty)) {
+                    std::cout << "order #" << id << " reduced to " << *qty << "\n";
+                    printBook(book, defaultDepth, useColor);
+                } else {
+                    std::cout << "cannot reduce order #" << id
+                              << " (not resting, or new qty is not between 1 and its current qty)\n";
+                }
             } else if (cmd == "advanceday") {
                 size_t pruned = book.advanceToNextDay();
                 std::cout << "day " << (book.currentDay() - 1) << " ended, day " << book.currentDay()
@@ -311,7 +354,7 @@ void runSession(Engine& book, bool useColor) {
                 auto tif = parseTif(tifStr);
 
                 if (!price || !qty || *qty == 0 || !tif) {
-                    std::cout << "usage: " << cmd << " <price> <qty> [gtc|fak|fok],  e.g. " << cmd << " 100.50 25 fok\n";
+                    std::cout << "usage: " << cmd << " <price> <qty> [gtc|fak|fok|gfd],  e.g. " << cmd << " 100.50 25 fok\n";
                     continue;
                 }
 
@@ -356,11 +399,12 @@ void runSession(Engine& book, bool useColor) {
             } else {
                 std::cout << "unknown command '" << cmd << "' -- type 'help' for the list\n";
             }
-        } catch (const std::out_of_range& e) {
-            // Only the bounded fast engine can throw this (price or id
-            // outside its configured range) -- OrderBook never does.
-            std::cout << "rejected: " << e.what() << "\n";
-        } catch (const std::invalid_argument& e) {
+        } catch (const std::exception& e) {
+            // Engines report invalid orders via std::invalid_argument (zero
+            // quantity, id already resting) and, for the bounded fast engine,
+            // std::out_of_range (price/id outside its configured range).
+            // Anything else is caught too, so one bad command never kills
+            // the session.
             std::cout << "rejected: " << e.what() << "\n";
         }
     }

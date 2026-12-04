@@ -1,8 +1,10 @@
-#include "fast_order_book.h"
+#include "orderbook/fast_order_book.h"
 
 #include <algorithm>
 #include <bit>       // std::countr_zero, std::countl_zero
 #include <stdexcept>
+#include <string>
+#include <utility>   // std::move
 
 namespace orderbook {
 
@@ -291,17 +293,24 @@ bool FastOrderBook::canFullyFill(Side side, Price price, Quantity quantity) cons
 
 // ---- public API -----------------------------------------------------------
 
+void FastOrderBook::validateNewOrder(OrderId id, Quantity quantity, const char* where) const {
+    if (id >= idToSlot_.size()) {
+        throw std::out_of_range(std::string(where) + ": order id exceeds configured maxOrderId");
+    }
+    if (quantity == 0) {
+        throw std::invalid_argument(std::string(where) + ": order quantity must be greater than zero");
+    }
+    if (idToSlot_[id] != -1) {
+        throw std::invalid_argument(std::string(where) + ": order id already resting");
+    }
+}
+
 std::span<const Trade> FastOrderBook::addLimitOrder(OrderId id, Side side, Price price, Quantity quantity,
                                                       TimeInForce tif) {
     if (price < minPrice_ || price >= maxPrice_) {
         throw std::out_of_range("FastOrderBook::addLimitOrder: price outside configured ladder range");
     }
-    if (id >= idToSlot_.size()) {
-        throw std::out_of_range("FastOrderBook::addLimitOrder: order id exceeds configured maxOrderId");
-    }
-    if (idToSlot_[id] != -1) {
-        throw std::invalid_argument("FastOrderBook::addLimitOrder: order id already resting");
-    }
+    validateNewOrder(id, quantity, "FastOrderBook::addLimitOrder");
 
     tradeScratch_.clear();
 
@@ -322,7 +331,7 @@ std::span<const Trade> FastOrderBook::addLimitOrder(OrderId id, Side side, Price
         idToSlot_[id] = slot;
         activeOrders_ += 1;
         if (tif == TimeInForce::GoodForDay) {
-            goodForDayOrders_.push_back(id);
+            goodForDayOrders_.push_back(GoodForDayEntry{id, order.sequence});
         }
     }
 
@@ -331,12 +340,7 @@ std::span<const Trade> FastOrderBook::addLimitOrder(OrderId id, Side side, Price
 }
 
 std::span<const Trade> FastOrderBook::addMarketOrder(OrderId id, Side side, Quantity quantity) {
-    if (id >= idToSlot_.size()) {
-        throw std::out_of_range("FastOrderBook::addMarketOrder: order id exceeds configured maxOrderId");
-    }
-    if (idToSlot_[id] != -1) {
-        throw std::invalid_argument("FastOrderBook::addMarketOrder: order id already resting");
-    }
+    validateNewOrder(id, quantity, "FastOrderBook::addMarketOrder");
 
     tradeScratch_.clear();
 
@@ -389,10 +393,15 @@ bool FastOrderBook::reduceOrder(OrderId id, Quantity newQuantity) {
 
 size_t FastOrderBook::advanceToNextDay() {
     size_t pruned = 0;
-    for (OrderId id : goodForDayOrders_) {
-        if (cancelOrder(id)) { // no-op (returns false) if already filled/canceled earlier
-            ++pruned;
+    for (const GoodForDayEntry& entry : goodForDayOrders_) {
+        // Skip entries whose order already filled/canceled, including the
+        // case where the id has since been reused by a newer order.
+        int32_t slot = idToSlot_[entry.id];
+        if (slot < 0 || pool_[static_cast<size_t>(slot)].order.sequence != entry.sequence) {
+            continue;
         }
+        (void)cancelOrder(entry.id);
+        ++pruned;
     }
     goodForDayOrders_.clear();
     ++currentDay_;
@@ -420,7 +429,7 @@ std::optional<Price> FastOrderBook::spread() const {
 
 std::vector<BookLevel> FastOrderBook::bidLevels(size_t depth) const {
     std::vector<BookLevel> result;
-    result.reserve(depth);
+    result.reserve(std::min(depth, numLevels_)); // depth is caller-supplied; never trust it as an allocation size
     auto idx = bestBidIndex();
     while (idx && result.size() < depth) {
         const PriceLevel& lvl = levels_[*idx];
@@ -433,7 +442,7 @@ std::vector<BookLevel> FastOrderBook::bidLevels(size_t depth) const {
 
 std::vector<BookLevel> FastOrderBook::askLevels(size_t depth) const {
     std::vector<BookLevel> result;
-    result.reserve(depth);
+    result.reserve(std::min(depth, numLevels_)); // depth is caller-supplied; never trust it as an allocation size
     auto idx = bestAskIndex();
     while (idx && result.size() < depth) {
         const PriceLevel& lvl = levels_[*idx];
