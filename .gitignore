@@ -1,0 +1,17 @@
+# Build output
+build/
+build-*/
+cmake-build-*/
+out/
+*.o
+*.obj
+*.exe
+*.pdb
+*.ilk
+
+# IDE / editor
+.vs/
+.vscode/
+.idea/
+*.swp
+CMakeUserPresets.json
