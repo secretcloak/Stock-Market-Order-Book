@@ -1,0 +1,27 @@
+buy 1.00 5
+sell 2.00 7
+cancel -1
+cancel -18446744073709551615
+cancel 2xyz
+cancel 1.2
+cancel 2 3
+cancel 99999999999999999999
+cancel
+reduce 1.9 2
+reduce -18446744073709551613 2
+reduce 1 2 3
+reduce 1 -2
+reduce 1
+book -1
+book 0
+book 5x
+orders 0
+trades -3
+buy 1.00 5 gtc extra
+sell 2.00 1 fok extra
+market buy 1 extra
+advanceday now
+help me
+quit now
+book
+orders

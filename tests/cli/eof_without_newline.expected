@@ -1,0 +1,57 @@
+Commands:
+  buy <price> <qty> [tif]   limit buy,   e.g. buy 100.50 25 fok
+  sell <price> <qty> [tif]  limit sell,  e.g. sell 101.00 10 fak
+     tif is gtc (default, rests until filled/canceled), fak/ioc
+     (fill what's available now, drop the rest), fok (fill the
+     whole order right now or reject it entirely -- never partial),
+     or gfd (rests like gtc, but pruned by 'advanceday')
+  market buy <qty>      market buy,  e.g. market buy 15
+  market sell <qty>     market sell, e.g. market sell 15
+  cancel <id>           cancel a resting order by id
+  reduce <id> <qty>     shrink a resting order to <qty> (keeps its
+                        place in the queue)
+  advanceday            end the trading day -- cancels every
+                        still-resting gfd order
+  book [depth]          redraw the book (default depth 8)
+  orders [n]            list resting orders one by one in matching
+                        order (default: up to 20 per side)
+  trades [n]            show the last n trades (default 10)
+  help                  show this message
+  quit / exit           leave
+Prices are dollars with at most two decimals; ids, quantities and
+counts are whole numbers. A malformed command (or one with extra
+words) only prints its usage. Each order gets the next free id, shown
+as #id; an order refused with 'rejected: ...' uses no id.
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+----------------------------------
+(book is empty)
+
+> order #1  buy 5 @ 1.00  [gtc]
+  no match -- resting in the book
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+----------------------------------
+         5         1.00
+
+> order #2  sell 3 @ 2.00  [gtc]
+  no match -- resting in the book
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+                   2.00          3
+--- spread 1.00 ---
+         5         1.00
+
+> 
+ASKS (best first)
+        ID        PRICE        QTY TIF        SEQ
+         2         2.00          3 gtc          2
+BIDS (best first)
+        ID        PRICE        QTY TIF        SEQ
+         1         1.00          5 gtc          1
+
+> 
+goodbye

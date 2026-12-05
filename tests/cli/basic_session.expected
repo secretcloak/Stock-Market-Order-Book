@@ -1,0 +1,293 @@
+Commands:
+  buy <price> <qty> [tif]   limit buy,   e.g. buy 100.50 25 fok
+  sell <price> <qty> [tif]  limit sell,  e.g. sell 101.00 10 fak
+     tif is gtc (default, rests until filled/canceled), fak/ioc
+     (fill what's available now, drop the rest), fok (fill the
+     whole order right now or reject it entirely -- never partial),
+     or gfd (rests like gtc, but pruned by 'advanceday')
+  market buy <qty>      market buy,  e.g. market buy 15
+  market sell <qty>     market sell, e.g. market sell 15
+  cancel <id>           cancel a resting order by id
+  reduce <id> <qty>     shrink a resting order to <qty> (keeps its
+                        place in the queue)
+  advanceday            end the trading day -- cancels every
+                        still-resting gfd order
+  book [depth]          redraw the book (default depth 8)
+  orders [n]            list resting orders one by one in matching
+                        order (default: up to 20 per side)
+  trades [n]            show the last n trades (default 10)
+  help                  show this message
+  quit / exit           leave
+Prices are dollars with at most two decimals; ids, quantities and
+counts are whole numbers. A malformed command (or one with extra
+words) only prints its usage. Each order gets the next free id, shown
+as #id; an order refused with 'rejected: ...' uses no id.
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+----------------------------------
+(book is empty)
+
+> Commands:
+  buy <price> <qty> [tif]   limit buy,   e.g. buy 100.50 25 fok
+  sell <price> <qty> [tif]  limit sell,  e.g. sell 101.00 10 fak
+     tif is gtc (default, rests until filled/canceled), fak/ioc
+     (fill what's available now, drop the rest), fok (fill the
+     whole order right now or reject it entirely -- never partial),
+     or gfd (rests like gtc, but pruned by 'advanceday')
+  market buy <qty>      market buy,  e.g. market buy 15
+  market sell <qty>     market sell, e.g. market sell 15
+  cancel <id>           cancel a resting order by id
+  reduce <id> <qty>     shrink a resting order to <qty> (keeps its
+                        place in the queue)
+  advanceday            end the trading day -- cancels every
+                        still-resting gfd order
+  book [depth]          redraw the book (default depth 8)
+  orders [n]            list resting orders one by one in matching
+                        order (default: up to 20 per side)
+  trades [n]            show the last n trades (default 10)
+  help                  show this message
+  quit / exit           leave
+Prices are dollars with at most two decimals; ids, quantities and
+counts are whole numbers. A malformed command (or one with extra
+words) only prints its usage. Each order gets the next free id, shown
+as #id; an order refused with 'rejected: ...' uses no id.
+
+> 
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+----------------------------------
+(book is empty)
+
+> (no trades yet)
+
+> 
+ASKS (best first)
+  (none)
+BIDS (best first)
+  (none)
+
+> order #1  buy 25 @ 100.50  [gtc]
+  no match -- resting in the book
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+----------------------------------
+        25       100.50
+
+> order #2  buy 10 @ 100.50  [gfd]
+  no match -- resting in the book
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+----------------------------------
+        35       100.50
+
+> order #3  buy 40 @ 99.75  [gtc]
+  no match -- resting in the book
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+----------------------------------
+        35       100.50
+        40        99.75
+
+> order #4  sell 15 @ 101.00  [gtc]
+  no match -- resting in the book
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+                 101.00         15
+--- spread 0.50 ---
+        35       100.50
+        40        99.75
+
+> order #5  sell 30 @ 101.25  [gfd]
+  no match -- resting in the book
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+                 101.25         30
+                 101.00         15
+--- spread 0.50 ---
+        35       100.50
+        40        99.75
+
+> order #6  sell 5 @ 102.00  [gtc]
+  no match -- resting in the book
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+                 102.00          5
+                 101.25         30
+                 101.00         15
+--- spread 0.50 ---
+        35       100.50
+        40        99.75
+
+> 
+ASKS (best first)
+        ID        PRICE        QTY TIF        SEQ
+         4       101.00         15 gtc          4
+         5       101.25         30 gfd          5
+         6       102.00          5 gtc          6
+BIDS (best first)
+        ID        PRICE        QTY TIF        SEQ
+         1       100.50         25 gtc          1
+         2       100.50         10 gfd          2
+         3        99.75         40 gtc          3
+
+> 
+ASKS (best first)
+        ID        PRICE        QTY TIF        SEQ
+         4       101.00         15 gtc          4
+BIDS (best first)
+        ID        PRICE        QTY TIF        SEQ
+         1       100.50         25 gtc          1
+
+> order #7  sell 30 @ 100.50  [fak]
+  trade  #1 x #7   qty=25   price=100.50
+  trade  #2 x #7   qty=5   price=100.50
+  fully filled
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+                 102.00          5
+                 101.25         30
+                 101.00         15
+--- spread 0.50 ---
+         5       100.50
+        40        99.75
+
+> order #8  sell 100 @ 99.00  [fok]
+  rejected -- not enough liquidity to fill all 100 immediately
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+                 102.00          5
+                 101.25         30
+                 101.00         15
+--- spread 0.50 ---
+         5       100.50
+        40        99.75
+
+> order #9  buy 50 @ 101.25  [fok]
+  rejected -- not enough liquidity to fill all 50 immediately
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+                 102.00          5
+                 101.25         30
+                 101.00         15
+--- spread 0.50 ---
+         5       100.50
+        40        99.75
+
+> order #10  buy 45 @ 101.25  [fok]
+  trade  #4 x #10   qty=15   price=101.00
+  trade  #5 x #10   qty=30   price=101.25
+  fully filled
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+                 102.00          5
+--- spread 1.50 ---
+         5       100.50
+        40        99.75
+
+> order #11  market sell 10
+  trade  #2 x #11   qty=5   price=100.50
+  trade  #3 x #11   qty=5   price=99.75
+  fully filled
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+                 102.00          5
+--- spread 2.25 ---
+        35        99.75
+
+> order #12  market buy 1000
+  trade  #6 x #12   qty=5   price=102.00
+  filled 5 of 1000; remaining 995 could not be filled and was dropped
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+----------------------------------
+        35        99.75
+
+> order #3 reduced to 20
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+----------------------------------
+        20        99.75
+
+> cannot reduce order #3 (not resting, or new qty must be at least 1 and less than the current qty)
+
+> canceled order #3
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+----------------------------------
+(book is empty)
+
+> no resting order #3 (already filled, canceled, or never existed)
+
+> order #13  buy 5 @ 100.00  [fak]
+  no match -- nothing to fill, order dropped
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+----------------------------------
+(book is empty)
+
+> order #14  sell 5 @ 100.00  [gfd]
+  no match -- resting in the book
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+                 100.00          5
+----------------------------------
+
+> day 0 ended, day 1 begins -- 1 gfd order(s) pruned
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+----------------------------------
+(book is empty)
+
+> day 1 ended, day 2 begins -- 0 gfd order(s) pruned
+
+> 
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+----------------------------------
+(book is empty)
+
+>   trade  #3 x #11   qty=5   price=99.75
+  trade  #6 x #12   qty=5   price=102.00
+
+>   trade  #1 x #7   qty=25   price=100.50
+  trade  #2 x #7   qty=5   price=100.50
+  trade  #4 x #10   qty=15   price=101.00
+  trade  #5 x #10   qty=30   price=101.25
+  trade  #2 x #11   qty=5   price=100.50
+  trade  #3 x #11   qty=5   price=99.75
+  trade  #6 x #12   qty=5   price=102.00
+
+> usage: market buy|sell <qty>,  e.g. market buy 15
+
+> usage: market buy|sell <qty>,  e.g. market buy 15
+
+> usage: buy <price> <qty> [gtc|fak|fok|gfd],  e.g. buy 100.50 25 fok
+
+> usage: buy <price> <qty> [gtc|fak|fok|gfd],  e.g. buy 100.50 25 fok
+
+> usage: buy <price> <qty> [gtc|fak|fok|gfd],  e.g. buy 100.50 25 fok
+
+> usage: buy <price> <qty> [gtc|fak|fok|gfd],  e.g. buy 100.50 25 fok
+
+> unknown command 'frobnicate' -- type 'help' for the list
+
+> 
+goodbye

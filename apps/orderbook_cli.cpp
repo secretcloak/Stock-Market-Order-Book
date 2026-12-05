@@ -9,7 +9,17 @@
 // runtime branching per command, and no duplicated logic to keep in sync.
 //
 // Usage:
-//   orderbook_cli [--classic|--fast] [SYMBOL]
+//   orderbook_cli [--fast | --classic] [--max-order-id N] [SYMBOL]
+//   orderbook_cli --help
+//
+//   --fast             FastOrderBook (the default): prices $0.01-$9,999.99
+//   --classic          OrderBook: any price in the engines' shared domain
+//   --max-order-id N   fast engine only: order ids are 1..N-1 (N >= 2,
+//                      default 1,000,000); once every id has been used, ids
+//                      of orders that are no longer resting are reused
+//
+// Exit codes: 0 normal exit (also --help), 1 the book could not be created,
+// 2 bad command-line arguments.
 //
 // Commands (also shown by typing 'help' inside the program):
 //   buy <price> <qty> [tif]   limit buy,   e.g. buy 100.50 25
@@ -26,21 +36,27 @@
 //   trades [n]                show the last n trades (default 10)
 //   help                      show the command list
 //   quit / exit               leave
+//
+// Input is strict: ids, quantities and counts are plain decimal digits,
+// prices have at most two decimals, and a command with a malformed or extra
+// argument prints its usage line and does nothing. Prices are printed from
+// the integer tick value, never through a double, so they are exact.
+
+#include "cli_format.h"
 
 #include "orderbook/fast_order_book.h"
 #include "orderbook/order_book.h"
 
 #include <algorithm>
-#include <cctype>
-#include <cstdio>
 #include <cstdlib>
-#include <iomanip>
+#include <exception>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <sstream>
-#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #if defined(_WIN32)
@@ -61,6 +77,7 @@
 #endif
 
 using namespace orderbook;
+using namespace orderbook::cli;
 
 namespace {
 
@@ -75,8 +92,27 @@ constexpr const char* BoldRed   = "\033[1;31m";
 constexpr const char* Yellow    = "\033[33m";
 } // namespace Ansi
 
+// The fast engine's ladder and default id range.
+constexpr Price kFastMinPrice = 1;                 // $0.01
+constexpr Price kFastMaxPrice = 1000000;           // exclusive: $9,999.99 is the top tick
+constexpr size_t kDefaultMaxOrderId = 1'000'000;   // ids 1..999,999
+constexpr uint64_t kLargestMaxOrderId = 100'000'000; // 400 MB of id table; plenty for a terminal
+
+bool envVarSet(const char* name) {
+#if defined(_MSC_VER)
+    // MSVC deprecates std::getenv (C4996) in favour of _dupenv_s.
+    char* value = nullptr;
+    size_t length = 0;
+    const bool set = _dupenv_s(&value, &length, name) == 0 && value != nullptr;
+    std::free(value);
+    return set;
+#else
+    return std::getenv(name) != nullptr;
+#endif
+}
+
 bool colorEnabled() {
-    if (std::getenv("NO_COLOR") != nullptr) return false;
+    if (envVarSet("NO_COLOR")) return false;
     if (ORDERBOOK_ISATTY(ORDERBOOK_FILENO(stdout)) == 0) return false;
 #if defined(_WIN32)
     // Windows consoles only interpret ANSI colour codes once virtual-terminal
@@ -95,118 +131,59 @@ std::string wrap(const std::string& text, const char* code, bool enabled) {
     return std::string(code) + text + Ansi::Reset;
 }
 
-template <typename T>
-std::string field(const T& value, int width) {
-    std::ostringstream oss;
-    oss << std::right << std::setw(width) << value;
-    return oss.str();
-}
-
-std::string priceField(Price ticks, int width) {
-    std::ostringstream oss;
-    oss << std::right << std::setw(width) << std::fixed << std::setprecision(2) << (ticks / 100.0);
-    return oss.str();
-}
-
-std::string toLower(std::string s) {
-    for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return s;
-}
-
-// Parses a dollar amount like "100", "100.5" or "100.50" into integer
-// cents. Rejects (rather than silently truncating) anything finer than one
-// cent, and anything too large to represent.
-std::optional<Price> parsePrice(const std::string& s) {
-    if (s.empty()) return std::nullopt;
-
-    auto dot = s.find('.');
-    std::string intPart  = (dot == std::string::npos) ? s : s.substr(0, dot);
-    std::string fracPart = (dot == std::string::npos) ? "" : s.substr(dot + 1);
-
-    auto allDigits = [](const std::string& t) {
-        return std::all_of(t.begin(), t.end(), [](unsigned char c) { return std::isdigit(c) != 0; });
-    };
-    if (intPart.empty() || !allDigits(intPart) || !allDigits(fracPart)) return std::nullopt;
-    if (fracPart.size() > 2) return std::nullopt; // sub-cent precision: not a valid tick
-    while (fracPart.size() < 2) fracPart.push_back('0');
-
-    try {
-        const Price whole = std::stoll(intPart);
-        const Price cents = std::stoll(fracPart);
-        if (whole > (std::numeric_limits<Price>::max() - cents) / 100) return std::nullopt;
-        return whole * 100 + cents;
-    } catch (...) {
-        return std::nullopt;
-    }
-}
-
-std::optional<Quantity> parseQuantity(const std::string& s) {
-    if (s.empty() || !std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c); })) {
-        return std::nullopt;
-    }
-    try {
-        return static_cast<Quantity>(std::stoull(s));
-    } catch (...) {
-        return std::nullopt;
-    }
-}
-
-// Empty input means "not specified" -> defaults to GoodTillCancel (the
-// existing/original behavior). Anything present but unrecognized is a
-// parse failure, same as a bad price or quantity would be.
-std::optional<TimeInForce> parseTif(const std::string& s) {
-    if (s.empty()) return TimeInForce::GoodTillCancel;
-    std::string lower = toLower(s);
-    if (lower == "gtc") return TimeInForce::GoodTillCancel;
-    if (lower == "fak" || lower == "ioc") return TimeInForce::FillAndKill;
-    if (lower == "fok") return TimeInForce::FillOrKill;
-    if (lower == "gfd") return TimeInForce::GoodForDay;
-    return std::nullopt;
-}
-
-const char* tifName(TimeInForce tif) {
-    switch (tif) {
-        case TimeInForce::GoodTillCancel: return "gtc";
-        case TimeInForce::FillAndKill:    return "fak";
-        case TimeInForce::FillOrKill:     return "fok";
-        case TimeInForce::GoodForDay:     return "gfd";
-    }
-    return "?";
+// The engines' exception messages start with the engine and function name
+// ("FastOrderBook::addLimitOrder: ..."); the user only needs the reason.
+std::string_view rejectReason(const std::exception& e) {
+    std::string_view msg = e.what();
+    const size_t colon = msg.rfind(": ");
+    if (colon != std::string_view::npos) msg.remove_prefix(colon + 2);
+    return msg;
 }
 
 // Works for both OrderBook and FastOrderBook: both expose askLevels/
 // bidLevels/spread/symbol with matching signatures, so this one template
 // covers both without either engine knowing the other exists.
+//
+// Each column is as wide as its default or its widest value in this
+// snapshot, whichever is larger, and columns are always separated by a
+// space, so even 20-digit quantities and prices never run together.
 template <typename Engine>
 void printBook(const Engine& book, size_t depth, bool useColor) {
-    auto asks = book.askLevels(depth);
-    auto bids = book.bidLevels(depth);
+    const auto asks = book.askLevels(depth);
+    const auto bids = book.bidLevels(depth);
+
+    size_t bidW = 10, priceW = 12, askW = 10;
+    for (const auto& lvl : asks) {
+        priceW = std::max(priceW, formatTicks(lvl.price).size());
+        askW = std::max(askW, std::to_string(lvl.totalQuantity).size());
+    }
+    for (const auto& lvl : bids) {
+        priceW = std::max(priceW, formatTicks(lvl.price).size());
+        bidW = std::max(bidW, std::to_string(lvl.totalQuantity).size());
+    }
 
     std::cout << "\n" << wrap("===== " + book.symbol() + " =====", Ansi::Bold, useColor) << "\n";
-    std::cout << field("BID QTY", 10) << field("PRICE", 12) << field("ASK QTY", 10) << "\n";
+    std::cout << padLeft("BID QTY", bidW) << ' ' << padLeft("PRICE", priceW) << ' ' << padLeft("ASK QTY", askW)
+              << "\n";
 
     for (size_t i = asks.size(); i-- > 0;) {
         const auto& lvl = asks[i];
         const char* code = (i == 0) ? Ansi::BoldRed : Ansi::Red;
-        std::cout << field("", 10)
-                   << wrap(priceField(lvl.price, 12), code, useColor)
-                   << wrap(field(lvl.totalQuantity, 10), code, useColor) << "\n";
+        std::cout << padLeft("", bidW) << ' ' << wrap(padLeft(formatTicks(lvl.price), priceW), code, useColor) << ' '
+                  << wrap(padLeft(std::to_string(lvl.totalQuantity), askW), code, useColor) << "\n";
     }
 
     if (auto s = book.spread()) {
-        std::ostringstream oss;
-        oss << "--- spread " << std::fixed << std::setprecision(2) << (*s / 100.0) << " ---";
-        std::cout << wrap(oss.str(), Ansi::Dim, useColor) << "\n";
+        std::cout << wrap("--- spread " + formatTicks(*s) + " ---", Ansi::Dim, useColor) << "\n";
     } else {
-        std::cout << wrap(std::string(25, '-'), Ansi::Dim, useColor) << "\n";
+        std::cout << wrap(std::string(bidW + 1 + priceW + 1 + askW, '-'), Ansi::Dim, useColor) << "\n";
     }
 
     for (size_t i = 0; i < bids.size(); ++i) {
         const auto& lvl = bids[i];
         const char* code = (i == 0) ? Ansi::BoldGreen : Ansi::Green;
-        std::cout << wrap(field(lvl.totalQuantity, 10), code, useColor)
-                   << wrap(priceField(lvl.price, 12), code, useColor)
-                   << field("", 10) << "\n";
+        std::cout << wrap(padLeft(std::to_string(lvl.totalQuantity), bidW), code, useColor) << ' '
+                  << wrap(padLeft(formatTicks(lvl.price), priceW), code, useColor) << "\n";
     }
 
     if (asks.empty() && bids.empty()) {
@@ -218,37 +195,49 @@ void printBook(const Engine& book, size_t depth, bool useColor) {
 // would match it (best price first, then arrival order within a price).
 template <typename Engine>
 void printOrders(const Engine& book, size_t perSide, bool useColor) {
-    auto printSide = [&](Side side, const char* title, const char* code) {
-        auto orders = book.orders(side, perSide);
+    const auto askOrders = book.orders(Side::Sell, perSide);
+    const auto bidOrders = book.orders(Side::Buy, perSide);
+
+    size_t idW = 10, priceW = 12, qtyW = 10, seqW = 10;
+    for (const auto* list : {&askOrders, &bidOrders}) {
+        for (const Order& o : *list) {
+            idW = std::max(idW, std::to_string(o.id).size());
+            priceW = std::max(priceW, formatTicks(o.price).size());
+            qtyW = std::max(qtyW, std::to_string(o.quantity).size());
+            seqW = std::max(seqW, std::to_string(o.sequence).size());
+        }
+    }
+
+    auto printSide = [&](const std::vector<Order>& orders, const char* title, const char* code) {
         std::cout << wrap(title, Ansi::Bold, useColor) << "\n";
         if (orders.empty()) {
             std::cout << "  (none)\n";
             return;
         }
-        std::cout << field("ID", 10) << field("PRICE", 12) << field("QTY", 10) << field("TIF", 6) << field("SEQ", 10)
-                  << "\n";
+        std::cout << padLeft("ID", idW) << ' ' << padLeft("PRICE", priceW) << ' ' << padLeft("QTY", qtyW) << ' '
+                  << padLeft("TIF", 3) << ' ' << padLeft("SEQ", seqW) << "\n";
         for (const Order& o : orders) {
-            std::cout << wrap(field(o.id, 10) + priceField(o.price, 12) + field(o.quantity, 10)
-                                  + field(tifName(o.tif), 6) + field(o.sequence, 10),
+            std::cout << wrap(padLeft(std::to_string(o.id), idW) + ' ' + padLeft(formatTicks(o.price), priceW) + ' '
+                                  + padLeft(std::to_string(o.quantity), qtyW) + ' ' + tifName(o.tif) + ' '
+                                  + padLeft(std::to_string(o.sequence), seqW),
                               code, useColor)
                       << "\n";
         }
     };
     std::cout << "\n";
-    printSide(Side::Sell, "ASKS (best first)", Ansi::Red);
-    printSide(Side::Buy, "BIDS (best first)", Ansi::Green);
+    printSide(askOrders, "ASKS (best first)", Ansi::Red);
+    printSide(bidOrders, "BIDS (best first)", Ansi::Green);
 }
 
 void printTrade(const Trade& t, bool useColor) {
     std::ostringstream oss;
-    oss << "  trade  #" << t.restingOrderId << " x #" << t.incomingOrderId
-        << "   qty=" << t.quantity
-        << "   price=" << std::fixed << std::setprecision(2) << (t.price / 100.0);
+    oss << "  trade  #" << t.restingOrderId << " x #" << t.incomingOrderId << "   qty=" << t.quantity
+        << "   price=" << formatTicks(t.price);
     std::cout << wrap(oss.str(), Ansi::Yellow, useColor) << "\n";
 }
 
-void printHelp() {
-    std::cout <<
+void printHelp(std::ostream& out) {
+    out <<
         "Commands:\n"
         "  buy <price> <qty> [tif]   limit buy,   e.g. buy 100.50 25 fok\n"
         "  sell <price> <qty> [tif]  limit sell,  e.g. sell 101.00 10 fak\n"
@@ -266,9 +255,36 @@ void printHelp() {
         "  book [depth]          redraw the book (default depth 8)\n"
         "  orders [n]            list resting orders one by one in matching\n"
         "                        order (default: up to 20 per side)\n"
-        "  trades [n]           show the last n trades (default 10)\n"
+        "  trades [n]            show the last n trades (default 10)\n"
         "  help                  show this message\n"
-        "  quit / exit           leave\n";
+        "  quit / exit           leave\n"
+        "Prices are dollars with at most two decimals; ids, quantities and\n"
+        "counts are whole numbers. A malformed command (or one with extra\n"
+        "words) only prints its usage. Each order gets the next free id, shown\n"
+        "as #id; an order refused with 'rejected: ...' uses no id.\n";
+}
+
+constexpr const char* kUsageLine = "usage: orderbook_cli [--fast | --classic] [--max-order-id N] [SYMBOL]\n";
+
+void printUsage(std::ostream& out) {
+    out << kUsageLine
+        << "       orderbook_cli --help\n"
+           "\n"
+           "  --fast             array-ladder FastOrderBook (the default); prices\n"
+           "                     $0.01-$9,999.99\n"
+           "  --classic          std::map-based OrderBook; any price\n"
+           "  --max-order-id N   --fast only: order ids run 1..N-1 (2 <= N <= "
+        << kLargestMaxOrderId
+        << ",\n"
+           "                     default "
+        << kDefaultMaxOrderId
+        << "); when they run out, ids of orders\n"
+           "                     that are no longer resting are reused\n"
+           "  -h, --help         show this message and exit\n"
+           "  SYMBOL             name shown above the book (default DEMO)\n"
+           "\n"
+           "Commands are read from standard input, one per line; type 'help' in\n"
+           "the program for the list. Set NO_COLOR to turn colours off.\n";
 }
 
 // The whole interactive command loop, generic over the engine type. Neither
@@ -276,13 +292,32 @@ void printHelp() {
 // engine -- exists; this just needs both to expose the same method names.
 // Instantiated once per engine type at compile time, so there's no vtable
 // and no per-command branch on "which engine am I talking to".
+//
+// Order ids are 1..idLimit-1. Each submission gets the first id, starting at
+// the one after the last accepted order's id and wrapping around, that is
+// not resting in the book, so the CLI keeps working however many orders it
+// has seen. The id is only "used" once the engine accepts the order: after
+// a rejection the next order gets the same id.
 template <typename Engine>
-void runSession(Engine& book, bool useColor) {
+void runSession(Engine& book, bool useColor, OrderId idLimit) {
     std::vector<Trade> tape;
     OrderId nextId = 1;
     const size_t defaultDepth = 8;
 
-    printHelp();
+    auto pickId = [&]() -> std::optional<OrderId> {
+        OrderId candidate = nextId;
+        for (OrderId tries = 1; tries < idLimit; ++tries) {
+            if (candidate >= idLimit) candidate = 1;
+            if (!book.findOrder(candidate)) return candidate;
+            ++candidate;
+        }
+        return std::nullopt;
+    };
+    auto reportIdsExhausted = [&] {
+        std::cout << "rejected: order id space exhausted (all " << (idLimit - 1) << " ids are resting)\n";
+    };
+
+    printHelp(std::cout);
     printBook(book, defaultDepth, useColor);
 
     std::string line;
@@ -291,116 +326,141 @@ void runSession(Engine& book, bool useColor) {
         if (!std::getline(std::cin, line)) break;
 
         std::istringstream iss(line);
-        std::string cmd;
-        iss >> cmd;
-        cmd = toLower(cmd);
-        if (cmd.empty()) continue;
+        std::vector<std::string> args;
+        for (std::string tok; iss >> tok;) args.push_back(tok);
+        if (args.empty()) continue;
+        const std::string cmd = toLower(args.front());
+        args.erase(args.begin());
 
         try {
             if (cmd == "quit" || cmd == "exit") {
+                if (!args.empty()) {
+                    std::cout << "usage: " << cmd << "\n";
+                    continue;
+                }
                 break;
             } else if (cmd == "help") {
-                printHelp();
-            } else if (cmd == "book") {
-                size_t depth = defaultDepth, requested;
-                if (iss >> requested && requested > 0) depth = requested;
-                printBook(book, depth, useColor);
-            } else if (cmd == "orders") {
-                size_t perSide = 20, requested;
-                if (iss >> requested && requested > 0) perSide = requested;
-                printOrders(book, perSide, useColor);
-            } else if (cmd == "trades") {
-                size_t n = 10, requested;
-                if (iss >> requested && requested > 0) n = requested;
-                if (tape.empty()) {
+                if (!args.empty()) {
+                    std::cout << "usage: help\n";
+                    continue;
+                }
+                printHelp(std::cout);
+            } else if (cmd == "book" || cmd == "orders" || cmd == "trades") {
+                const size_t fallback = (cmd == "book") ? defaultDepth : (cmd == "orders") ? size_t{20} : size_t{10};
+                std::optional<size_t> n = fallback;
+                if (args.size() > 1) n.reset();
+                else if (args.size() == 1) n = parseCount(args[0]);
+                if (!n) {
+                    if (cmd == "book") std::cout << "usage: book [depth]   (depth: 1 or more, default 8)\n";
+                    else if (cmd == "orders") std::cout << "usage: orders [n]   (n per side: 1 or more, default 20)\n";
+                    else std::cout << "usage: trades [n]   (n: 1 or more, default 10)\n";
+                    continue;
+                }
+                if (cmd == "book") {
+                    printBook(book, *n, useColor);
+                } else if (cmd == "orders") {
+                    printOrders(book, *n, useColor);
+                } else if (tape.empty()) {
                     std::cout << "(no trades yet)\n";
                 } else {
-                    size_t start = (tape.size() > n) ? tape.size() - n : 0;
+                    const size_t start = (tape.size() > *n) ? tape.size() - *n : 0;
                     for (size_t i = start; i < tape.size(); ++i) printTrade(tape[i], useColor);
                 }
             } else if (cmd == "cancel") {
-                OrderId id;
-                if (!(iss >> id)) {
+                const auto id = (args.size() == 1) ? parseId(args[0]) : std::nullopt;
+                if (!id) {
                     std::cout << "usage: cancel <id>\n";
                     continue;
                 }
-                if (book.cancelOrder(id)) {
-                    std::cout << "canceled order #" << id << "\n";
+                if (book.cancelOrder(*id)) {
+                    std::cout << "canceled order #" << *id << "\n";
                     printBook(book, defaultDepth, useColor);
                 } else {
-                    std::cout << "no resting order #" << id << " (already filled, canceled, or never existed)\n";
+                    std::cout << "no resting order #" << *id << " (already filled, canceled, or never existed)\n";
                 }
             } else if (cmd == "reduce") {
-                OrderId id;
-                std::string qtyStr;
-                if (!(iss >> id >> qtyStr)) {
+                const auto id = (args.size() == 2) ? parseId(args[0]) : std::nullopt;
+                const auto qty = (args.size() == 2) ? parseQuantity(args[1]) : std::nullopt;
+                if (!id || !qty) {
                     std::cout << "usage: reduce <id> <qty>\n";
                     continue;
                 }
-                auto qty = parseQuantity(qtyStr);
-                if (!qty) {
-                    std::cout << "usage: reduce <id> <qty>\n";
-                    continue;
-                }
-                if (book.reduceOrder(id, *qty)) {
-                    std::cout << "order #" << id << " reduced to " << *qty << "\n";
+                if (book.reduceOrder(*id, *qty)) {
+                    std::cout << "order #" << *id << " reduced to " << *qty << "\n";
                     printBook(book, defaultDepth, useColor);
                 } else {
-                    std::cout << "cannot reduce order #" << id
-                              << " (not resting, or new qty is not between 1 and its current qty)\n";
+                    std::cout << "cannot reduce order #" << *id
+                              << " (not resting, or new qty must be at least 1 and less than the current qty)\n";
                 }
             } else if (cmd == "advanceday") {
-                size_t pruned = book.advanceToNextDay();
+                if (!args.empty()) {
+                    std::cout << "usage: advanceday\n";
+                    continue;
+                }
+                const size_t pruned = book.advanceToNextDay();
                 std::cout << "day " << (book.currentDay() - 1) << " ended, day " << book.currentDay()
                           << " begins -- " << pruned << " gfd order(s) pruned\n";
                 if (pruned > 0) printBook(book, defaultDepth, useColor);
             } else if (cmd == "market") {
-                std::string sideStr, qtyStr;
-                iss >> sideStr >> qtyStr;
-                sideStr = toLower(sideStr);
-                auto qty = parseQuantity(qtyStr);
-
+                const std::string sideStr = !args.empty() ? toLower(args[0]) : std::string();
+                const auto qty = (args.size() == 2) ? parseQuantity(args[1]) : std::nullopt;
                 if ((sideStr != "buy" && sideStr != "sell") || !qty || *qty == 0) {
                     std::cout << "usage: market buy|sell <qty>,  e.g. market buy 15\n";
                     continue;
                 }
 
-                Side side = (sideStr == "buy") ? Side::Buy : Side::Sell;
-                OrderId id = nextId++;
-                auto trades = book.addMarketOrder(id, side, *qty);
+                const auto id = pickId();
+                if (!id) {
+                    reportIdsExhausted();
+                    continue;
+                }
+                const Side side = (sideStr == "buy") ? Side::Buy : Side::Sell;
+                const auto trades = book.addMarketOrder(*id, side, *qty);
+                nextId = *id + 1; // only an accepted order uses up its id
 
-                std::cout << "order #" << id << "  market " << sideStr << " " << *qty << "\n";
+                std::cout << "order #" << *id << "  market " << sideStr << " " << *qty << "\n";
                 Quantity filled = 0;
-                for (auto& t : trades) { printTrade(t, useColor); tape.push_back(t); filled += t.quantity; }
+                for (const auto& t : trades) {
+                    printTrade(t, useColor);
+                    tape.push_back(t);
+                    filled += t.quantity;
+                }
                 if (filled < *qty) {
-                    std::cout << "  filled " << filled << " of " << *qty
-                              << "; remaining " << (*qty - filled) << " could not be filled and was dropped\n";
+                    std::cout << "  filled " << filled << " of " << *qty << "; remaining " << (*qty - filled)
+                              << " could not be filled and was dropped\n";
                 } else {
                     std::cout << "  fully filled\n";
                 }
                 printBook(book, defaultDepth, useColor);
             } else if (cmd == "buy" || cmd == "sell") {
-                std::string priceStr, qtyStr, tifStr;
-                iss >> priceStr >> qtyStr >> tifStr;
-                auto price = parsePrice(priceStr);
-                auto qty = parseQuantity(qtyStr);
-                auto tif = parseTif(tifStr);
-
+                const bool arity = args.size() == 2 || args.size() == 3;
+                const auto price = arity ? parsePrice(args[0]) : std::nullopt;
+                const auto qty = arity ? parseQuantity(args[1]) : std::nullopt;
+                const auto tif = arity ? parseTif(args.size() == 3 ? args[2] : std::string()) : std::nullopt;
                 if (!price || !qty || *qty == 0 || !tif) {
-                    std::cout << "usage: " << cmd << " <price> <qty> [gtc|fak|fok|gfd],  e.g. " << cmd << " 100.50 25 fok\n";
+                    std::cout << "usage: " << cmd << " <price> <qty> [gtc|fak|fok|gfd],  e.g. " << cmd
+                              << " 100.50 25 fok\n";
                     continue;
                 }
 
-                Side side = (cmd == "buy") ? Side::Buy : Side::Sell;
-                OrderId id = nextId++;
-                auto trades = book.addLimitOrder(id, side, *price, *qty, *tif);
+                const auto id = pickId();
+                if (!id) {
+                    reportIdsExhausted();
+                    continue;
+                }
+                const Side side = (cmd == "buy") ? Side::Buy : Side::Sell;
+                const auto trades = book.addLimitOrder(*id, side, *price, *qty, *tif);
+                nextId = *id + 1; // only an accepted order uses up its id
 
-                std::cout << "order #" << id << "  " << cmd << " " << *qty << " @ "
-                          << std::fixed << std::setprecision(2) << (*price / 100.0)
-                          << "  [" << tifName(*tif) << "]\n";
+                std::cout << "order #" << *id << "  " << cmd << " " << *qty << " @ " << formatTicks(*price) << "  ["
+                          << tifName(*tif) << "]\n";
 
                 Quantity filled = 0;
-                for (auto& t : trades) { printTrade(t, useColor); tape.push_back(t); filled += t.quantity; }
+                for (const auto& t : trades) {
+                    printTrade(t, useColor);
+                    tape.push_back(t);
+                    filled += t.quantity;
+                }
 
                 if (*tif == TimeInForce::FillOrKill) {
                     // FillOrKill either fully fills or never touches the book at
@@ -433,48 +493,88 @@ void runSession(Engine& book, bool useColor) {
                 std::cout << "unknown command '" << cmd << "' -- type 'help' for the list\n";
             }
         } catch (const std::exception& e) {
-            // Engines report invalid orders via std::invalid_argument (zero
-            // quantity, id already resting) and, for the bounded fast engine,
-            // std::out_of_range (price/id outside its configured range).
-            // Anything else is caught too, so one bad command never kills
-            // the session.
-            std::cout << "rejected: " << e.what() << "\n";
+            // Engines report invalid orders via std::invalid_argument,
+            // std::out_of_range (price outside the ladder or the price domain),
+            // std::overflow_error (the price level's total would pass 2^64-1)
+            // and std::length_error (fast engine's pool is full). Anything else
+            // is caught too, so one bad command never kills the session. The
+            // order's id is not used up.
+            std::cout << "rejected: " << rejectReason(e) << "\n";
         }
     }
 
     std::cout << "\ngoodbye\n";
 }
 
+int usageError(const std::string& message) {
+    std::cerr << "orderbook_cli: " << message << "\n"
+              << kUsageLine << "Try 'orderbook_cli --help' for more information.\n";
+    return 2;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     std::string symbol = "DEMO";
+    bool haveSymbol = false;
     bool useFast = true;
+    std::optional<size_t> maxOrderId;
 
     for (int i = 1; i < argc; ++i) {
-        std::string arg = argv[i];
-        if (arg == "--classic") useFast = false;
-        else if (arg == "--fast") useFast = true;
-        else symbol = arg;
+        const std::string arg = argv[i];
+        if (arg == "--help" || arg == "-h") {
+            printUsage(std::cout);
+            return 0;
+        } else if (arg == "--classic") {
+            useFast = false;
+        } else if (arg == "--fast") {
+            useFast = true;
+        } else if (arg == "--max-order-id") {
+            if (i + 1 >= argc) return usageError("option '--max-order-id' needs a value");
+            const std::string value = argv[++i];
+            const auto n = parseUnsigned(value);
+            if (!n || *n < 2 || *n > kLargestMaxOrderId) {
+                return usageError("invalid --max-order-id '" + value + "' (must be a whole number from 2 to "
+                                  + std::to_string(kLargestMaxOrderId) + ")");
+            }
+            maxOrderId = static_cast<size_t>(*n);
+        } else if (!arg.empty() && arg[0] == '-') {
+            return usageError("unknown option '" + arg + "'");
+        } else if (haveSymbol) {
+            return usageError("more than one SYMBOL given ('" + symbol + "' and '" + arg + "')");
+        } else {
+            symbol = arg;
+            haveSymbol = true;
+        }
     }
+    if (!useFast && maxOrderId) return usageError("--max-order-id only applies to --fast");
 
     const bool useColor = colorEnabled();
 
     if (useFast) {
-        constexpr Price minPrice = 1;       // $0.01
-        constexpr Price maxPrice = 1000000; // $9,999.99 -- see fast_order_book.h for why this is bounded
-        FastOrderBook book(symbol, minPrice, maxPrice, /*expectedOrders=*/8192, /*maxOrderId=*/1000000);
+        std::unique_ptr<FastOrderBook> book;
+        try {
+            book = std::make_unique<FastOrderBook>(symbol, kFastMinPrice, kFastMaxPrice, /*expectedOrders=*/8192,
+                                                   maxOrderId.value_or(kDefaultMaxOrderId));
+        } catch (const std::exception& e) {
+            std::cerr << "orderbook_cli: cannot create the order book: " << e.what() << "\n";
+            return 1;
+        }
+        const OrderId idLimit = static_cast<OrderId>(book->maxOrderId());
         std::cout << wrap("Interactive Order Book -- " + symbol
-                           + "  [fast engine: array ladder + pooled orders, prices $0.01-$9,999.99]",
-                           Ansi::Bold, useColor) << "\n";
-        std::cout << "(run with --classic for the unbounded std::map reference engine)\n";
-        runSession(book, useColor);
+                              + "  [fast engine: array ladder + pooled orders, prices $0.01-$9,999.99, ids 1-"
+                              + std::to_string(idLimit - 1) + "]",
+                          Ansi::Bold, useColor)
+                  << "\n";
+        std::cout << "(run with --classic for the std::map reference engine, which takes any price)\n";
+        runSession(*book, useColor, idLimit);
     } else {
         OrderBook book(symbol);
         std::cout << wrap("Interactive Order Book -- " + symbol + "  [classic engine: std::map, any price]",
-                           Ansi::Bold, useColor) << "\n";
+                          Ansi::Bold, useColor)
+                  << "\n";
         std::cout << "(run with --fast, the default, for the array/pool-based engine)\n";
-        runSession(book, useColor);
+        runSession(book, useColor, std::numeric_limits<OrderId>::max());
     }
 
     return 0;

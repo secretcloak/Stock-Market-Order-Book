@@ -88,9 +88,11 @@ one matching thread.
 ```
 include/orderbook/   public headers (order_book.h, fast_order_book.h)
 src/                 engine implementations
-apps/                orderbook_cli.cpp: interactive terminal front-end
+apps/                orderbook_cli.cpp: interactive terminal front-end,
+                     cli_format.h: its parsing/formatting helpers
 tests/               unit_tests.cpp, differential_test.cpp + fuzz_core.h,
                      alloc_failure_test.cpp, torn_touch_test.cpp, perf_one_sided.cpp
+tests/cli/           CLI golden-transcript tests (inputs, expected output, runners)
 bench/               benchmark.cpp: throughput/latency benchmark
 ```
 
@@ -110,7 +112,8 @@ ctest --test-dir build -C Release --output-on-failure
 
 ```sh
 make          # builds build/orderbook_cli, the test programs and benchmark
-make test     # runs every test program and a short benchmark smoke run
+make test     # runs every test program, the CLI transcript tests and a short benchmark smoke run
+make check-cli  # only the CLI golden-transcript tests
 make bench    # runs the full benchmark (BENCH_ARGS="mix 7 1 nolat" to choose)
 make run      # starts the CLI
 ```
@@ -118,11 +121,23 @@ make run      # starts the CLI
 ## Interactive CLI
 
 ```sh
-build/orderbook_cli [--fast | --classic] [SYMBOL]
+build/orderbook_cli [--fast | --classic] [--max-order-id N] [SYMBOL]
+build/orderbook_cli --help
 ```
 
 `--fast` (the default) uses `FastOrderBook` with prices from $0.01 to $9,999.99.
-`--classic` uses the unbounded `OrderBook`.
+`--classic` uses `OrderBook`, which takes any price in the shared domain.
+`--help` (or `-h`) prints the usage and exits with status 0; an unknown option,
+a second SYMBOL or a bad `--max-order-id` prints an error and exits with status 2.
+
+Each order gets the next free id, shown as `#id` in the echo. An order the
+engine refuses (`rejected: ...`, e.g. a price outside the ladder) uses no id.
+In `--fast` mode ids run from 1 to N-1 (`--max-order-id N`, default 1,000,000,
+`FastOrderBook`'s id-table size); after the last one the CLI wraps around and
+reuses the ids of orders that are no longer resting, so it keeps working for
+any number of orders. If all N-1 ids are resting it says
+`rejected: order id space exhausted` until an order leaves the book. Because of
+the reuse, an id identifies an order only while it rests.
 
 ```
 buy <price> <qty> [tif]    limit buy,  e.g. buy 100.50 25        (tif: gtc | fak/ioc | fok | gfd)
@@ -137,8 +152,13 @@ trades [n]                 show the last n trades
 help, quit
 ```
 
-Prices are entered in dollars with at most two decimals. Colours are turned off
-when output isn't a terminal, or when `NO_COLOR` is set.
+Prices are entered in dollars with at most two decimals and are printed from
+the integer tick value, so every price prints exactly. Ids, quantities and
+counts must be plain decimal numbers (`cancel -1`, `cancel 2xyz` or
+`cancel 1 2` print the usage and change nothing), and every command with a
+malformed or extra argument just prints its usage line. Book columns widen to
+fit their values. Colours are turned off when output isn't a terminal, or when
+`NO_COLOR` is set.
 
 ## Tests
 
@@ -172,6 +192,14 @@ when output isn't a terminal, or when `NO_COLOR` is set.
   pair or one the book was never in. It is written to run under ThreadSanitizer.
 - **`perf_one_sided`** (Release builds only, ctest label `perf`) guards against
   the old empty-side bitmap rescan with generous time bounds.
+- **CLI golden transcripts** (`tests/cli/`, ctest `cli_<case>`, `make check-cli`)
+  feed scripted input to `orderbook_cli` with `NO_COLOR=1` and compare the
+  output with checked-in expected files, for `--fast` and `--classic`, plus exit
+  codes and messages for bad arguments: id reuse with `--max-order-id 5`, strict
+  id parsing, exact prices and column widths, huge quantities and the
+  level-overflow rejection, CRLF input and a missing final newline, and a
+  2,000-command random script whose output must be identical on both engines.
+  See `tests/cli/README.md` for the case format.
 - **`benchmark`** (not part of the test suite, apart from a short smoke run)
   replays deterministic workloads (`mix`, `churn`, `sweep`, `fok`, `mixwide`,
   `sparse`, `onesided`) against both engines, reports throughput and per-op
