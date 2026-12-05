@@ -4,7 +4,15 @@
 #include <bit>       // std::countr_zero, std::countl_zero
 #include <stdexcept>
 #include <string>
-#include <utility>   // std::move
+#include <utility>   // std::move, std::pair
+
+// With ORDERBOOK_CHECK_INVARIANTS defined, every mutating public method
+// re-verifies the whole book before it returns (debug/fuzz builds only).
+#ifdef ORDERBOOK_CHECK_INVARIANTS
+#define ORDERBOOK_VERIFY_INVARIANTS() checkInvariants(false)
+#else
+#define ORDERBOOK_VERIFY_INVARIANTS() ((void)0)
+#endif
 
 namespace orderbook {
 
@@ -315,6 +323,7 @@ std::span<const Trade> FastOrderBook::addLimitOrder(OrderId id, Side side, Price
     tradeScratch_.clear();
 
     if (tif == TimeInForce::FillOrKill && !canFullyFill(side, price, quantity)) {
+        ORDERBOOK_VERIFY_INVARIANTS();
         return tradeScratch_; // rejected outright -- book untouched, no partial fill
     }
 
@@ -336,6 +345,7 @@ std::span<const Trade> FastOrderBook::addLimitOrder(OrderId id, Side side, Price
     }
 
     publishTouch();
+    ORDERBOOK_VERIFY_INVARIANTS();
     return tradeScratch_;
 }
 
@@ -349,14 +359,19 @@ std::span<const Trade> FastOrderBook::addMarketOrder(OrderId id, Side side, Quan
     // unfilled remainder is simply dropped -- market orders never rest
 
     publishTouch();
+    ORDERBOOK_VERIFY_INVARIANTS();
     return tradeScratch_;
 }
 
 bool FastOrderBook::cancelOrder(OrderId id) {
-    if (id >= idToSlot_.size()) return false;
+    if (id >= idToSlot_.size()) {
+        ORDERBOOK_VERIFY_INVARIANTS();
+        return false;
+    }
 
     int32_t slot = idToSlot_[id];
     if (slot < 0) [[unlikely]] {
+        ORDERBOOK_VERIFY_INVARIANTS();
         return false; // most cancels target a real, still-resting order
     }
 
@@ -374,20 +389,31 @@ bool FastOrderBook::cancelOrder(OrderId id) {
     activeOrders_ -= 1;
 
     publishTouch();
+    ORDERBOOK_VERIFY_INVARIANTS();
     return true;
 }
 
 bool FastOrderBook::reduceOrder(OrderId id, Quantity newQuantity) {
-    if (id >= idToSlot_.size()) return false;
+    if (id >= idToSlot_.size()) {
+        ORDERBOOK_VERIFY_INVARIANTS();
+        return false;
+    }
     int32_t slot = idToSlot_[id];
-    if (slot < 0) return false;
+    if (slot < 0) {
+        ORDERBOOK_VERIFY_INVARIANTS();
+        return false;
+    }
 
     Node& node = pool_[static_cast<size_t>(slot)];
-    if (newQuantity == 0 || newQuantity >= node.order.quantity) return false;
+    if (newQuantity == 0 || newQuantity >= node.order.quantity) {
+        ORDERBOOK_VERIFY_INVARIANTS();
+        return false;
+    }
 
     Quantity delta = node.order.quantity - newQuantity;
     node.order.quantity = newQuantity;
     levels_[static_cast<size_t>(node.levelIndex)].totalQty -= delta;
+    ORDERBOOK_VERIFY_INVARIANTS();
     return true;
 }
 
@@ -405,6 +431,7 @@ size_t FastOrderBook::advanceToNextDay() {
     }
     goodForDayOrders_.clear();
     ++currentDay_;
+    ORDERBOOK_VERIFY_INVARIANTS();
     return pruned; // cancelOrder already called publishTouch() for each successful prune
 }
 
@@ -450,6 +477,262 @@ std::vector<BookLevel> FastOrderBook::askLevels(size_t depth) const {
         idx = lowestSetBitFrom(askOccupied_, *idx + 1);
     }
     return result;
+}
+
+// ---- read-only per-order (L3) view -----------------------------------------
+
+std::optional<Order> FastOrderBook::findOrder(OrderId id) const noexcept {
+    if (id >= idToSlot_.size()) return std::nullopt;
+    const int32_t slot = idToSlot_[id];
+    if (slot < 0) return std::nullopt;
+    return pool_[static_cast<size_t>(slot)].order;
+}
+
+std::vector<Order> FastOrderBook::orders(Side side, size_t maxOrders) const {
+    std::vector<Order> result;
+    if (maxOrders == 0) return result;
+    auto visitLevel = [&](size_t idx) {
+        for (int32_t s = levels_[idx].head; s != -1 && result.size() < maxOrders;
+             s = pool_[static_cast<size_t>(s)].next) {
+            result.push_back(pool_[static_cast<size_t>(s)].order);
+        }
+    };
+    if (side == Side::Buy) {
+        for (auto idx = bestBidIndex(); idx && result.size() < maxOrders;
+             idx = (*idx == 0) ? std::nullopt : highestSetBitFrom(bidOccupied_, *idx - 1)) {
+            visitLevel(*idx);
+        }
+    } else {
+        for (auto idx = bestAskIndex(); idx && result.size() < maxOrders; idx = lowestSetBitFrom(askOccupied_, *idx + 1)) {
+            visitLevel(*idx);
+        }
+    }
+    return result;
+}
+
+// ---- invariant checker ------------------------------------------------------
+//
+// Deliberately reads the raw bitmaps instead of calling bestBidIndex() /
+// bestAskIndex(): those refresh the mutable hints, which would repair a stale
+// hint before F6 got a chance to look at it.
+
+namespace {
+
+[[noreturn]] void invariantFailure(const std::string& what) {
+    throw std::logic_error("FastOrderBook::checkInvariants: " + what);
+}
+
+std::string levelName(size_t idx, Price price) {
+    return "level " + std::to_string(idx) + " (price " + std::to_string(price) + ")";
+}
+
+} // namespace
+
+void FastOrderBook::checkInvariants(bool fullLevelScan) const {
+    const size_t words = (numLevels_ + 63) / 64;
+    if (levels_.size() != numLevels_ || bidOccupied_.size() != words || askOccupied_.size() != words) {
+        invariantFailure("F1: ladder/bitmap sizes do not match numLevels_ " + std::to_string(numLevels_));
+    }
+
+    // F1: no bit at or above numLevels_.
+    if (numLevels_ % 64 != 0) {
+        const uint64_t padding = ~uint64_t{0} << (numLevels_ % 64);
+        if ((bidOccupied_.back() & padding) != 0 || (askOccupied_.back() & padding) != 0) {
+            invariantFailure("F1: bitmap bit set at or above numLevels_ " + std::to_string(numLevels_)
+                             + " (word " + std::to_string(words - 1) + ")");
+        }
+    }
+
+    // F2: no level is occupied on both sides.
+    for (size_t w = 0; w < words; ++w) {
+        const uint64_t both = bidOccupied_[w] & askOccupied_[w];
+        if (both != 0) {
+            const size_t idx = w * 64 + static_cast<size_t>(std::countr_zero(both));
+            invariantFailure("F2: " + levelName(idx, minPrice_ + static_cast<Price>(idx))
+                             + " is marked occupied on both sides");
+        }
+    }
+
+    // F3: walk every occupied level.
+    std::vector<unsigned char> visited(pool_.size(), 0); // 0 = unseen, 1 = live, 2 = on the free list
+    size_t reachable = 0;
+    auto checkLevel = [&](size_t idx, Side side) {
+        const PriceLevel& lvl = levels_[idx];
+        const Price price = minPrice_ + static_cast<Price>(idx);
+        auto where = [&] { return levelName(idx, price); };
+        if (lvl.head == -1 || lvl.tail == -1 || lvl.orderCount == 0) {
+            invariantFailure("F3: occupied " + where() + " has no orders (head " + std::to_string(lvl.head)
+                             + ", tail " + std::to_string(lvl.tail) + ", count " + std::to_string(lvl.orderCount) + ")");
+        }
+        int32_t prev = -1;
+        uint32_t count = 0;
+        Quantity sum = 0;
+        bool sumOverflowed = false;
+        Sequence lastSequence = 0;
+        for (int32_t s = lvl.head; s != -1; s = pool_[static_cast<size_t>(s)].next) {
+            if (s < 0 || static_cast<size_t>(s) >= pool_.size()) {
+                invariantFailure("F3: slot " + std::to_string(s) + " out of range at " + where());
+            }
+            const size_t slot = static_cast<size_t>(s);
+            if (visited[slot] != 0) invariantFailure("F3: slot " + std::to_string(s) + " visited twice at " + where());
+            visited[slot] = 1;
+
+            const Node& node = pool_[slot];
+            auto at = [&] {
+                return " (slot " + std::to_string(s) + ", order " + std::to_string(node.order.id) + ", " + where() + ")";
+            };
+            if (node.prev != prev) invariantFailure("F3: prev link " + std::to_string(node.prev) + " != " + std::to_string(prev) + at());
+            if (node.levelIndex != static_cast<int32_t>(idx)) {
+                invariantFailure("F3: node levelIndex " + std::to_string(node.levelIndex) + " is wrong" + at());
+            }
+            if (node.order.side != side) invariantFailure("F3: order side does not match the bitmap" + at());
+            if (node.order.price != price) invariantFailure("F3: order price " + std::to_string(node.order.price) + " != level price" + at());
+            if (node.order.quantity == 0) invariantFailure("F3: resting order with zero quantity" + at());
+            if (node.order.type != OrderType::Limit) invariantFailure("F3: resting order is not a limit order" + at());
+            if (count != 0 && node.order.sequence <= lastSequence) {
+                invariantFailure("F3: sequence " + std::to_string(node.order.sequence) + " not above previous "
+                                 + std::to_string(lastSequence) + at());
+            }
+            if (node.order.id >= idToSlot_.size() || idToSlot_[node.order.id] != s) {
+                invariantFailure("F3: idToSlot_ does not point at the order" + at());
+            }
+            lastSequence = node.order.sequence;
+            if (sum > std::numeric_limits<Quantity>::max() - node.order.quantity) sumOverflowed = true;
+            sum += node.order.quantity;
+            ++count;
+            prev = s;
+        }
+        if (lvl.tail != prev) {
+            invariantFailure("F3: tail " + std::to_string(lvl.tail) + " is not the last slot " + std::to_string(prev)
+                             + " at " + where());
+        }
+        if (lvl.orderCount != count) {
+            invariantFailure("F3: orderCount " + std::to_string(lvl.orderCount) + " != " + std::to_string(count)
+                             + " orders walked at " + where());
+        }
+        if (sumOverflowed || lvl.totalQty != sum) {
+            invariantFailure("F3: totalQty " + std::to_string(lvl.totalQty) + " != exact sum of order quantities"
+                             + (sumOverflowed ? std::string(" (sum exceeds 2^64-1)") : " " + std::to_string(sum))
+                             + " at " + where());
+        }
+        reachable += count;
+    };
+    for (size_t w = 0; w < words; ++w) {
+        for (uint64_t bits = bidOccupied_[w]; bits != 0; bits &= bits - 1) {
+            checkLevel(w * 64 + static_cast<size_t>(std::countr_zero(bits)), Side::Buy);
+        }
+        for (uint64_t bits = askOccupied_[w]; bits != 0; bits &= bits - 1) {
+            checkLevel(w * 64 + static_cast<size_t>(std::countr_zero(bits)), Side::Sell);
+        }
+    }
+
+    // F4: the id table, the live count and the reachable nodes agree.
+    if (reachable != activeOrders_) {
+        invariantFailure("F4: activeOrders_ " + std::to_string(activeOrders_) + " != " + std::to_string(reachable)
+                         + " reachable orders");
+    }
+    size_t mapped = 0;
+    for (size_t id = 0; id < idToSlot_.size(); ++id) {
+        const int32_t s = idToSlot_[id];
+        if (s == -1) continue;
+        ++mapped;
+        if (s < 0 || static_cast<size_t>(s) >= pool_.size() || visited[static_cast<size_t>(s)] != 1) {
+            invariantFailure("F4: idToSlot_[" + std::to_string(id) + "] = " + std::to_string(s)
+                             + " is not a reachable resting order");
+        }
+    }
+    if (mapped != reachable) {
+        invariantFailure("F4: idToSlot_ has " + std::to_string(mapped) + " entries but " + std::to_string(reachable)
+                         + " orders are reachable");
+    }
+
+    // F5: the free list holds only dead, distinct slots, and nothing leaks.
+    for (int32_t s : freeList_) {
+        if (s < 0 || static_cast<size_t>(s) >= pool_.size()) invariantFailure("F5: free slot " + std::to_string(s) + " out of range");
+        unsigned char& mark = visited[static_cast<size_t>(s)];
+        if (mark == 1) invariantFailure("F5: free list holds live slot " + std::to_string(s));
+        if (mark == 2) invariantFailure("F5: free list holds slot " + std::to_string(s) + " twice");
+        mark = 2;
+    }
+    if (freeList_.size() + activeOrders_ != pool_.size()) {
+        invariantFailure("F5: pool leak: " + std::to_string(freeList_.size()) + " free + " + std::to_string(activeOrders_)
+                         + " live != pool size " + std::to_string(pool_.size()));
+    }
+
+    // Exact best levels, straight from the bitmaps.
+    std::optional<size_t> bestBidIdx, bestAskIdx;
+    for (size_t w = words; w-- > 0;) {
+        if (bidOccupied_[w] != 0) {
+            bestBidIdx = w * 64 + static_cast<size_t>(63 - std::countl_zero(bidOccupied_[w]));
+            break;
+        }
+    }
+    for (size_t w = 0; w < words; ++w) {
+        if (askOccupied_[w] != 0) {
+            bestAskIdx = w * 64 + static_cast<size_t>(std::countr_zero(askOccupied_[w]));
+            break;
+        }
+    }
+
+    // F6: a best-price hint may be stale (its level emptied), but nothing may
+    // be occupied on the better side of it -- bestBidIndex()/bestAskIndex()
+    // only ever search from the hint towards worse prices.
+    if (bidHint_) {
+        if (*bidHint_ >= numLevels_) invariantFailure("F6: bid hint " + std::to_string(*bidHint_) + " out of range");
+        if (bestBidIdx && *bestBidIdx > *bidHint_) {
+            invariantFailure("F6: bid occupied at level " + std::to_string(*bestBidIdx) + " above the bid hint "
+                             + std::to_string(*bidHint_));
+        }
+    }
+    if (askHint_) {
+        if (*askHint_ >= numLevels_) invariantFailure("F6: ask hint " + std::to_string(*askHint_) + " out of range");
+        if (bestAskIdx && *bestAskIdx < *askHint_) {
+            invariantFailure("F6: ask occupied at level " + std::to_string(*bestAskIdx) + " below the ask hint "
+                             + std::to_string(*askHint_));
+        }
+    }
+
+    // F7: the published touch mirrors the exact best prices.
+    const Price bid = bestBidIdx ? minPrice_ + static_cast<Price>(*bestBidIdx) : kNoPrice;
+    const Price ask = bestAskIdx ? minPrice_ + static_cast<Price>(*bestAskIdx) : kNoPrice;
+    if (publishedBestBid() != bid || publishedBestAsk() != ask) {
+        invariantFailure("F7: published touch " + std::to_string(publishedBestBid()) + "/" + std::to_string(publishedBestAsk())
+                         + " != best prices " + std::to_string(bid) + "/" + std::to_string(ask));
+    }
+
+    // F8: not crossed.
+    if (bestBidIdx && bestAskIdx && *bestBidIdx >= *bestAskIdx) {
+        invariantFailure("F8: crossed book, best bid " + std::to_string(bid) + " >= best ask " + std::to_string(ask));
+    }
+
+    // F9: every resting GoodForDay order is registered with its own sequence.
+    std::vector<std::pair<OrderId, Sequence>> registered;
+    registered.reserve(goodForDayOrders_.size());
+    for (const GoodForDayEntry& e : goodForDayOrders_) registered.emplace_back(e.id, e.sequence);
+    std::sort(registered.begin(), registered.end());
+    for (size_t slot = 0; slot < pool_.size(); ++slot) {
+        if (visited[slot] != 1) continue;
+        const Order& o = pool_[slot].order;
+        if (o.tif == TimeInForce::GoodForDay
+            && !std::binary_search(registered.begin(), registered.end(), std::make_pair(o.id, o.sequence))) {
+            invariantFailure("F9: resting GoodForDay order " + std::to_string(o.id) + " (sequence "
+                             + std::to_string(o.sequence) + ") is not registered for advanceToNextDay");
+        }
+    }
+
+    // F10 (O(levels), opt-in): every unoccupied level is clean.
+    if (fullLevelScan) {
+        for (size_t idx = 0; idx < numLevels_; ++idx) {
+            if (testBit(bidOccupied_, idx) || testBit(askOccupied_, idx)) continue;
+            const PriceLevel& lvl = levels_[idx];
+            if (lvl.orderCount != 0 || lvl.totalQty != 0 || lvl.head != -1 || lvl.tail != -1) {
+                invariantFailure("F10: unoccupied " + levelName(idx, minPrice_ + static_cast<Price>(idx))
+                                 + " is not clean (count " + std::to_string(lvl.orderCount) + ", qty "
+                                 + std::to_string(lvl.totalQty) + ", head " + std::to_string(lvl.head) + ", tail "
+                                 + std::to_string(lvl.tail) + ")");
+            }
+        }
+    }
 }
 
 } // namespace orderbook
