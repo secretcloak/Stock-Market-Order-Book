@@ -3,17 +3,27 @@
 // Every behavioural scenario is written once, as a template over the engine
 // type, and run against both OrderBook (reference) and FastOrderBook
 // (optimized) -- the two are specified to behave identically, so there is no
-// reason to maintain two copies of the same test. Engine-specific behaviour
-// (FastOrderBook's bounds checks and published touch price) is tested
-// separately at the bottom.
+// reason to maintain two copies of the same test. The templated FastOrderBook
+// uses the ladder [-50'000, 150'000), so every shared test also runs with a
+// non-zero, negative minPrice. Scenarios that are asymmetric by nature (FAK,
+// FOK, GFD) take the aggressor's side as a parameter and run mirrored for
+// both sides. Engine-specific behaviour (FastOrderBook's bounds checks,
+// ladder edges and published touch price) is tested separately, and the
+// invariant checker is tested by corrupting each engine's private state
+// through InvariantTestAccess.
 //
 // CHECK is a plain function-style macro, not assert(): it keeps working in
-// Release / -DNDEBUG builds instead of silently compiling away.
+// Release / -DNDEBUG builds instead of silently compiling away. Failures are
+// printed as "file:line: expr" so IDEs can jump to them.
 
 #include "orderbook/fast_order_book.h"
 #include "orderbook/order_book.h"
 
+#include <cstdint>
 #include <iostream>
+#include <iterator>
+#include <limits>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -27,14 +37,14 @@ int failures = 0;
 int checks   = 0;
 const char* currentEngine = "";
 
-#define CHECK(cond)                                                                       \
-    do {                                                                                  \
-        ++checks;                                                                         \
-        if (!(cond)) {                                                                    \
-            std::cerr << "FAILED [" << currentEngine << "] " << __func__ << ": " << #cond \
-                      << " (line " << __LINE__ << ")\n";                                 \
-            ++failures;                                                                   \
-        }                                                                                 \
+#define CHECK(cond)                                                                                  \
+    do {                                                                                             \
+        ++checks;                                                                                    \
+        if (!(cond)) {                                                                               \
+            std::cerr << __FILE__ << ":" << __LINE__ << ": CHECK(" << #cond << ") failed [" << currentEngine \
+                      << "] in " << __func__ << "\n";                                                \
+            ++failures;                                                                              \
+        }                                                                                            \
     } while (0)
 
 template <typename Fn>
@@ -49,31 +59,97 @@ bool throwsInvalidArgument(Fn&& fn) {
     return false;
 }
 
+template <typename Fn>
+bool throwsOutOfRange(Fn&& fn) {
+    try {
+        fn();
+    } catch (const std::out_of_range&) {
+        return true;
+    } catch (...) {
+        return false;
+    }
+    return false;
+}
+
+constexpr Price kFastMin = -50'000;
+constexpr Price kFastMax = 150'000;
+constexpr size_t kFastMaxOrderId = 1000;
+
 // Uniform construction + uniform trade result type for both engines.
 template <typename Engine> Engine makeBook();
 template <> OrderBook makeBook<OrderBook>() { return OrderBook("TEST"); }
 template <> FastOrderBook makeBook<FastOrderBook>() {
-    return FastOrderBook("TEST", /*minPrice=*/0, /*maxPrice=*/100000, /*expectedOrders=*/16, /*maxOrderId=*/1000);
+    return FastOrderBook("TEST", kFastMin, kFastMax, /*expectedOrders=*/16, kFastMaxOrderId);
 }
 
 std::vector<Trade> toVec(const std::vector<Trade>& t) { return t; }
 std::vector<Trade> toVec(std::span<const Trade> t) { return {t.begin(), t.end()}; }
 
+// Every order placed through these helpers is followed by a full invariant
+// check (including FastOrderBook's O(levels) scan).
+template <typename Engine>
+bool invariantsHold(const Engine& b) {
+    try {
+        b.checkInvariants(true);
+        return true;
+    } catch (const std::logic_error& e) {
+        std::cerr << "  invariant violated: " << e.what() << "\n";
+        return false;
+    }
+}
+
 template <typename Engine>
 std::vector<Trade> limit(Engine& b, OrderId id, Side side, Price price, Quantity qty,
                          TimeInForce tif = TimeInForce::GoodTillCancel) {
-    return toVec(b.addLimitOrder(id, side, price, qty, tif));
+    auto trades = toVec(b.addLimitOrder(id, side, price, qty, tif));
+    CHECK(invariantsHold(b));
+    return trades;
 }
 
 template <typename Engine>
 std::vector<Trade> market(Engine& b, OrderId id, Side side, Quantity qty) {
-    return toVec(b.addMarketOrder(id, side, qty));
+    auto trades = toVec(b.addMarketOrder(id, side, qty));
+    CHECK(invariantsHold(b));
+    return trades;
 }
 
 Quantity totalQty(const std::vector<Trade>& trades) {
     Quantity total = 0;
     for (const auto& t : trades) total += t.quantity;
     return total;
+}
+
+Side opposite(Side s) { return s == Side::Buy ? Side::Sell : Side::Buy; }
+
+// Mirrors a price written for a Buy aggressor around 10,000 so the same
+// scenario can be replayed with a Sell aggressor: "above the buyer's limit"
+// becomes "below the seller's limit".
+Price mirror(Side aggressor, Price p) { return aggressor == Side::Buy ? p : 20'000 - p; }
+
+template <typename Engine>
+std::vector<OrderId> ids(const Engine& b, Side side) {
+    std::vector<OrderId> out;
+    b.forEachOrder(side, [&](const Order& o) { out.push_back(o.id); });
+    return out;
+}
+
+template <typename Engine>
+std::vector<Order> l3(const Engine& b) {
+    std::vector<Order> out;
+    b.forEachOrder(Side::Buy, [&](const Order& o) { out.push_back(o); });
+    b.forEachOrder(Side::Sell, [&](const Order& o) { out.push_back(o); });
+    return out;
+}
+
+bool sameOrders(const std::vector<Order>& a, const std::vector<Order>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i].id != b[i].id || a[i].side != b[i].side || a[i].type != b[i].type || a[i].tif != b[i].tif
+            || a[i].price != b[i].price || a[i].quantity != b[i].quantity || a[i].sequence != b[i].sequence) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // ---- core matching --------------------------------------------------------
@@ -169,6 +245,22 @@ void test_depth_aggregates_levels_best_first() {
     CHECK(book.bidLevels(1).size() == 1);
 }
 
+// Blind spot: only bidLevels(1) was ever truncated.
+template <typename Engine>
+void test_ask_levels_truncate_to_depth() {
+    auto book = makeBook<Engine>();
+    limit(book, 1, Side::Sell, 10200, 1);
+    limit(book, 2, Side::Sell, 10000, 2);
+    limit(book, 3, Side::Sell, 10100, 3);
+    CHECK(book.askLevels(0).empty());
+    auto one = book.askLevels(1);
+    CHECK(one.size() == 1 && one[0].price == 10000 && one[0].totalQuantity == 2);
+    auto two = book.askLevels(2);
+    CHECK(two.size() == 2 && two[0].price == 10000 && two[1].price == 10100);
+    CHECK(book.askLevels(3).size() == 3 && book.askLevels(4).size() == 3);
+    CHECK(book.bidLevels(0).empty());
+}
+
 template <typename Engine>
 void test_cancel_order() {
     auto book = makeBook<Engine>();
@@ -178,6 +270,7 @@ void test_cancel_order() {
     CHECK(!book.cancelOrder(999)); // never existed
     CHECK(!book.bestBid().has_value());
     CHECK(book.orderCount() == 0);
+    CHECK(invariantsHold(book));
 }
 
 template <typename Engine>
@@ -192,6 +285,25 @@ void test_cancel_keeps_rest_of_queue_in_order() {
     if (trades.size() == 2) {
         CHECK(trades[0].restingOrderId == 1 && trades[1].restingOrderId == 3);
     }
+}
+
+// Blind spot: id 0 and ids at/above FastOrderBook's maxOrderId.
+template <typename Engine>
+void test_cancel_and_reduce_unusual_ids() {
+    auto book = makeBook<Engine>();
+    CHECK(!book.cancelOrder(0));
+    CHECK(!book.reduceOrder(0, 1));
+    CHECK(!book.cancelOrder(kFastMaxOrderId));
+    CHECK(!book.reduceOrder(kFastMaxOrderId, 1));
+    CHECK(!book.cancelOrder(std::numeric_limits<OrderId>::max()));
+    CHECK(!book.reduceOrder(std::numeric_limits<OrderId>::max(), 1));
+    // id 0 is an ordinary id
+    limit(book, 0, Side::Buy, 10000, 10);
+    CHECK(book.reduceOrder(0, 3));
+    CHECK(book.findOrder(0) && book.findOrder(0)->quantity == 3);
+    CHECK(book.cancelOrder(0));
+    CHECK(book.orderCount() == 0);
+    CHECK(invariantsHold(book));
 }
 
 template <typename Engine>
@@ -212,6 +324,20 @@ void test_market_order_on_empty_book() {
     auto book = makeBook<Engine>();
     CHECK(market(book, 1, Side::Sell, 10).empty());
     CHECK(book.orderCount() == 0);
+}
+
+// Blind spot: a market order reusing a resting id must be rejected with the
+// book untouched (it must not trade against its namesake or anything else).
+template <typename Engine>
+void test_market_order_with_resting_id_is_rejected() {
+    auto book = makeBook<Engine>();
+    limit(book, 1, Side::Buy, 10000, 10);
+    limit(book, 2, Side::Sell, 10100, 10);
+    const auto before = l3(book);
+    CHECK(throwsInvalidArgument([&] { (void)book.addMarketOrder(2, Side::Buy, 5); }));
+    CHECK(throwsInvalidArgument([&] { (void)book.addMarketOrder(1, Side::Sell, 5); }));
+    CHECK(sameOrders(l3(book), before));
+    CHECK(invariantsHold(book));
 }
 
 template <typename Engine>
@@ -239,65 +365,135 @@ void test_reduce_keeps_time_priority() {
     CHECK(trades.size() == 1 && trades[0].restingOrderId == 1); // still first in line
 }
 
-// ---- time in force --------------------------------------------------------
+// Blind spot: reducing an order that already traded, and reducing to 1.
+template <typename Engine>
+void test_reduce_partially_filled_order() {
+    auto book = makeBook<Engine>();
+    limit(book, 1, Side::Sell, 10000, 10);
+    limit(book, 2, Side::Sell, 10000, 10);
+    limit(book, 3, Side::Buy, 10000, 4); // order 1 now has 6 left
+    CHECK(!book.reduceOrder(1, 6));      // equal to the remaining quantity
+    CHECK(!book.reduceOrder(1, 8));      // below the original 10, above the remaining 6
+    CHECK(book.reduceOrder(1, 5));
+    CHECK(book.askLevels(1)[0].totalQuantity == 15);
+    CHECK(book.reduceOrder(1, 1));
+    CHECK(book.askLevels(1)[0].totalQuantity == 11);
+    CHECK(!book.reduceOrder(1, 1));
+    CHECK(book.findOrder(1) && book.findOrder(1)->quantity == 1);
+    CHECK(invariantsHold(book));
+    auto trades = limit(book, 4, Side::Buy, 10000, 2);
+    CHECK(trades.size() == 2 && trades[0].restingOrderId == 1 && trades[0].quantity == 1
+          && trades[1].restingOrderId == 2 && trades[1].quantity == 1);
+}
+
+// Blind spot: Trade::sequence was never checked by any test.
+template <typename Engine>
+void test_trade_sequences_strictly_increase() {
+    auto book = makeBook<Engine>();
+    limit(book, 1, Side::Sell, 10000, 1);
+    limit(book, 2, Side::Sell, 10000, 1);
+    limit(book, 3, Side::Sell, 10100, 1);
+    auto first = limit(book, 4, Side::Buy, 10100, 3);
+    CHECK(first.size() == 3);
+    for (size_t i = 0; i < first.size(); ++i) {
+        CHECK(first[i].sequence > 0);
+        if (i > 0) CHECK(first[i].sequence > first[i - 1].sequence);
+    }
+    limit(book, 5, Side::Buy, 9000, 2);
+    auto second = market(book, 6, Side::Sell, 2);
+    CHECK(second.size() == 1 && !first.empty() && second[0].sequence > first.back().sequence);
+    // A rested order's sequence sits between the trades around it.
+    limit(book, 7, Side::Sell, 10000, 1);
+    auto third = limit(book, 8, Side::Buy, 10000, 1);
+    auto resting7 = book.findOrder(7);
+    CHECK(!resting7.has_value()); // fully filled
+    CHECK(third.size() == 1 && !second.empty() && third[0].sequence > second[0].sequence);
+}
+
+// ---- time in force (each scenario runs for both aggressor sides) -----------
 
 template <typename Engine>
-void test_fill_and_kill_drops_remainder() {
+void test_fill_and_kill_drops_remainder(Side s) {
     auto book = makeBook<Engine>();
-    limit(book, 1, Side::Sell, 10000, 5);
-    auto trades = limit(book, 2, Side::Buy, 10000, 20, TimeInForce::FillAndKill);
+    limit(book, 1, opposite(s), 10000, 5);
+    auto trades = limit(book, 2, s, 10000, 20, TimeInForce::FillAndKill);
     CHECK(trades.size() == 1 && trades[0].quantity == 5);
     CHECK(book.orderCount() == 0);
-    CHECK(!book.bestBid().has_value());
+    CHECK(!book.bestBid().has_value() && !book.bestAsk().has_value());
 }
 
 template <typename Engine>
-void test_fill_and_kill_zero_liquidity() {
+void test_fill_and_kill_zero_liquidity(Side s) {
     auto book = makeBook<Engine>();
-    auto trades = limit(book, 1, Side::Buy, 10000, 10, TimeInForce::FillAndKill);
+    limit(book, 1, opposite(s), mirror(s, 10100), 5); // beyond the limit
+    auto trades = limit(book, 2, s, 10000, 10, TimeInForce::FillAndKill);
     CHECK(trades.empty());
-    CHECK(book.orderCount() == 0);
+    CHECK(book.orderCount() == 1);
 }
 
 template <typename Engine>
-void test_fill_or_kill_rejects_if_insufficient() {
+void test_fill_or_kill_rejects_if_insufficient(Side s) {
     auto book = makeBook<Engine>();
-    limit(book, 1, Side::Sell, 10000, 5);
-    auto trades = limit(book, 2, Side::Buy, 10000, 10, TimeInForce::FillOrKill);
+    limit(book, 1, opposite(s), 10000, 5);
+    const auto before = l3(book);
+    auto trades = limit(book, 2, s, 10000, 10, TimeInForce::FillOrKill);
     CHECK(trades.empty());
     CHECK(book.orderCount() == 1); // resting order untouched
-    CHECK(book.bestAsk() == 10000);
-    auto asks = book.askLevels(1);
-    CHECK(asks.size() == 1 && asks[0].totalQuantity == 5);
+    CHECK(sameOrders(l3(book), before));
+    auto levels = s == Side::Buy ? book.askLevels(1) : book.bidLevels(1);
+    CHECK(levels.size() == 1 && levels[0].totalQuantity == 5);
 }
 
+// For s == Sell this is the "bids 10000x5 and 9900x50, FOK sell 10000x10"
+// case: the 9900 bids are below the seller's limit and must not count.
 template <typename Engine>
-void test_fill_or_kill_ignores_liquidity_beyond_limit() {
+void test_fill_or_kill_ignores_liquidity_beyond_limit(Side s) {
     auto book = makeBook<Engine>();
-    limit(book, 1, Side::Sell, 10000, 5);
-    limit(book, 2, Side::Sell, 10100, 50); // plenty, but above the limit
-    auto trades = limit(book, 3, Side::Buy, 10000, 10, TimeInForce::FillOrKill);
+    limit(book, 1, opposite(s), 10000, 5);
+    limit(book, 2, opposite(s), mirror(s, 10100), 50); // plenty, but beyond the limit
+    auto trades = limit(book, 3, s, 10000, 10, TimeInForce::FillOrKill);
     CHECK(trades.empty());
     CHECK(book.orderCount() == 2);
+    auto best = s == Side::Buy ? book.askLevels(1) : book.bidLevels(1);
+    CHECK(best.size() == 1 && best[0].price == 10000 && best[0].totalQuantity == 5);
 }
 
 template <typename Engine>
-void test_fill_or_kill_fills_across_multiple_levels() {
+void test_fill_or_kill_fills_across_multiple_levels(Side s) {
     auto book = makeBook<Engine>();
-    limit(book, 1, Side::Sell, 10000, 5);
-    limit(book, 2, Side::Sell, 10010, 5);
-    limit(book, 3, Side::Sell, 10020, 5);
-    auto trades = limit(book, 4, Side::Buy, 10020, 15, TimeInForce::FillOrKill);
+    limit(book, 1, opposite(s), mirror(s, 10000), 5);
+    limit(book, 2, opposite(s), mirror(s, 10010), 5);
+    limit(book, 3, opposite(s), mirror(s, 10020), 5);
+    auto trades = limit(book, 4, s, mirror(s, 10020), 15, TimeInForce::FillOrKill);
     CHECK(trades.size() == 3);
     CHECK(totalQty(trades) == 15);
     CHECK(book.orderCount() == 0);
 }
 
+// Exactly the available liquidity (spread over 3 levels, several orders) is
+// accepted; one more than that is rejected with the L3 view unchanged.
 template <typename Engine>
-void test_good_for_day_pruned_by_advance_only_gfd() {
+void test_fill_or_kill_exact_liquidity_boundary(Side s) {
     auto book = makeBook<Engine>();
-    limit(book, 1, Side::Buy, 10000, 10, TimeInForce::GoodForDay);
-    limit(book, 2, Side::Buy, 9950, 5); // plain GTC, must survive
+    limit(book, 1, opposite(s), mirror(s, 10000), 3);
+    limit(book, 2, opposite(s), mirror(s, 10000), 4);
+    limit(book, 3, opposite(s), mirror(s, 10010), 5);
+    limit(book, 4, opposite(s), mirror(s, 10020), 6);
+    limit(book, 5, opposite(s), mirror(s, 10030), 100); // beyond the limit
+    const auto before = l3(book);
+    auto rejected = limit(book, 6, s, mirror(s, 10020), 19, TimeInForce::FillOrKill);
+    CHECK(rejected.empty());
+    CHECK(sameOrders(l3(book), before));
+    auto filled = limit(book, 7, s, mirror(s, 10020), 18, TimeInForce::FillOrKill);
+    CHECK(filled.size() == 4 && totalQty(filled) == 18);
+    CHECK(book.orderCount() == 1 && book.findOrder(5).has_value());
+}
+
+template <typename Engine>
+void test_good_for_day_pruned_by_advance_only_gfd(Side s) {
+    auto book = makeBook<Engine>();
+    limit(book, 1, s, 10000, 10, TimeInForce::GoodForDay);
+    limit(book, 2, s, mirror(s, 9950), 5); // plain GTC, must survive
     CHECK(book.currentDay() == 0);
     CHECK(book.advanceToNextDay() == 1);
     CHECK(book.currentDay() == 1);
@@ -306,25 +502,62 @@ void test_good_for_day_pruned_by_advance_only_gfd() {
 }
 
 template <typename Engine>
-void test_good_for_day_already_gone_is_harmless() {
+void test_good_for_day_already_gone_is_harmless(Side s) {
     auto book = makeBook<Engine>();
-    limit(book, 1, Side::Buy, 10000, 10, TimeInForce::GoodForDay);
+    limit(book, 1, s, 10000, 10, TimeInForce::GoodForDay);
     CHECK(book.cancelOrder(1));
     CHECK(book.advanceToNextDay() == 0);
 }
 
 template <typename Engine>
-void test_good_for_day_survives_partial_fill_then_gets_pruned() {
+void test_good_for_day_survives_partial_fill_then_gets_pruned(Side s) {
     auto book = makeBook<Engine>();
-    limit(book, 1, Side::Buy, 10000, 10, TimeInForce::GoodForDay);
-    auto trades = limit(book, 2, Side::Sell, 10000, 4);
+    limit(book, 1, s, 10000, 10, TimeInForce::GoodForDay);
+    auto trades = limit(book, 2, opposite(s), 10000, 4);
     CHECK(trades.size() == 1 && trades[0].quantity == 4);
     CHECK(book.orderCount() == 1);
     CHECK(book.advanceToNextDay() == 1);
     CHECK(book.orderCount() == 0);
+    CHECK(invariantsHold(book));
 }
 
-// ---- regression tests for bugs fixed on this branch -----------------------
+// Bug: a stale GoodForDay entry (order already filled) whose id was later
+// reused by a GTC order caused advanceToNextDay() to cancel the GTC order.
+template <typename Engine>
+void test_good_for_day_does_not_prune_reused_id(Side s) {
+    auto book = makeBook<Engine>();
+    limit(book, 7, s, 10000, 10, TimeInForce::GoodForDay);
+    limit(book, 8, opposite(s), 10000, 10); // fully fills GFD #7
+    limit(book, 7, s, mirror(s, 9500), 3);  // new GTC order reusing id 7
+    CHECK(book.advanceToNextDay() == 0);
+    CHECK(book.orderCount() == 1);
+    CHECK((s == Side::Buy ? book.bestBid() : book.bestAsk()) == mirror(s, 9500));
+}
+
+template <typename Engine>
+void test_good_for_day_reused_id_that_is_also_gfd_is_pruned_once(Side s) {
+    auto book = makeBook<Engine>();
+    limit(book, 7, s, 10000, 10, TimeInForce::GoodForDay);
+    CHECK(book.cancelOrder(7));
+    limit(book, 7, s, mirror(s, 9500), 3, TimeInForce::GoodForDay);
+    CHECK(book.advanceToNextDay() == 1);
+    CHECK(book.orderCount() == 0);
+}
+
+template <typename Engine>
+void test_advance_day_twice() {
+    auto book = makeBook<Engine>();
+    limit(book, 1, Side::Buy, 10000, 10, TimeInForce::GoodForDay);
+    limit(book, 2, Side::Sell, 10100, 10, TimeInForce::GoodForDay);
+    limit(book, 3, Side::Sell, 10200, 10);
+    CHECK(book.advanceToNextDay() == 2);
+    CHECK(book.advanceToNextDay() == 0);
+    CHECK(book.currentDay() == 2);
+    CHECK(book.orderCount() == 1 && book.findOrder(3).has_value());
+    CHECK(invariantsHold(book));
+}
+
+// ---- regression tests for bugs fixed in v1 ---------------------------------
 
 // Bug: OrderBook accepted a second order with an id that was still resting,
 // overwriting its index entry and leaving the first order stranded in the
@@ -366,29 +599,6 @@ void test_zero_quantity_is_rejected() {
     CHECK(book.orderCount() == 1);
 }
 
-// Bug: a stale GoodForDay entry (order already filled) whose id was later
-// reused by a GTC order caused advanceToNextDay() to cancel the GTC order.
-template <typename Engine>
-void test_good_for_day_does_not_prune_reused_id() {
-    auto book = makeBook<Engine>();
-    limit(book, 7, Side::Buy, 10000, 10, TimeInForce::GoodForDay);
-    limit(book, 8, Side::Sell, 10000, 10); // fully fills GFD #7
-    limit(book, 7, Side::Buy, 9500, 3);    // new GTC order reusing id 7
-    CHECK(book.advanceToNextDay() == 0);
-    CHECK(book.orderCount() == 1);
-    CHECK(book.bestBid() == 9500);
-}
-
-template <typename Engine>
-void test_good_for_day_reused_id_that_is_also_gfd_is_pruned_once() {
-    auto book = makeBook<Engine>();
-    limit(book, 7, Side::Buy, 10000, 10, TimeInForce::GoodForDay);
-    CHECK(book.cancelOrder(7));
-    limit(book, 7, Side::Buy, 9500, 3, TimeInForce::GoodForDay);
-    CHECK(book.advanceToNextDay() == 1);
-    CHECK(book.orderCount() == 0);
-}
-
 // Bug: FastOrderBook::bidLevels/askLevels reserved `depth` elements up
 // front, so a large caller-supplied depth threw/crashed (the CLI's
 // "book 99999999999999" terminated the program).
@@ -407,6 +617,69 @@ void test_huge_depth_request_is_safe() {
     CHECK(ok);
 }
 
+// ---- per-order (L3) view ---------------------------------------------------
+
+template <typename Engine>
+void test_l3_queue_order_survives_fill_reduce_cancel_and_reuse() {
+    auto book = makeBook<Engine>();
+    limit(book, 1, Side::Buy, 100, 10);
+    limit(book, 2, Side::Buy, 100, 10);
+    limit(book, 3, Side::Buy, 100, 10);
+    const auto original1 = book.findOrder(1);
+    CHECK(original1 && original1->sequence > 0 && original1->type == OrderType::Limit
+          && original1->tif == TimeInForce::GoodTillCancel && original1->side == Side::Buy && original1->price == 100);
+
+    // A partial fill shrinks id 1 in place: same position, same sequence.
+    auto trades = limit(book, 4, Side::Sell, 100, 4);
+    CHECK(trades.size() == 1 && trades[0].restingOrderId == 1);
+    CHECK((ids(book, Side::Buy) == std::vector<OrderId>{1, 2, 3}));
+    auto after1 = book.findOrder(1);
+    CHECK(after1 && original1 && after1->quantity == 6 && after1->sequence == original1->sequence);
+
+    // reduceOrder keeps the queue position too.
+    CHECK(book.reduceOrder(2, 7));
+    CHECK((ids(book, Side::Buy) == std::vector<OrderId>{1, 2, 3}));
+    CHECK(book.findOrder(2) && book.findOrder(2)->quantity == 7);
+
+    // cancel removes it from the view.
+    const auto original2 = book.findOrder(2);
+    CHECK(book.cancelOrder(2));
+    CHECK(!book.findOrder(2).has_value());
+    CHECK((ids(book, Side::Buy) == std::vector<OrderId>{1, 3}));
+
+    // A full fill also removes it.
+    limit(book, 5, Side::Sell, 100, 6);
+    CHECK(!book.findOrder(1).has_value());
+    CHECK((ids(book, Side::Buy) == std::vector<OrderId>{3}));
+
+    // Reusing id 2: a fresh sequence, at the back of the queue.
+    limit(book, 2, Side::Buy, 100, 1);
+    CHECK((ids(book, Side::Buy) == std::vector<OrderId>{3, 2}));
+    auto reused = book.findOrder(2);
+    CHECK(reused && original2 && reused->sequence > original2->sequence && reused->quantity == 1);
+    CHECK(ids(book, Side::Sell).empty());
+}
+
+template <typename Engine>
+void test_l3_orders_best_price_first_on_both_sides() {
+    auto book = makeBook<Engine>();
+    limit(book, 1, Side::Sell, 10200, 1);
+    limit(book, 2, Side::Sell, 10100, 1);
+    limit(book, 3, Side::Sell, 10100, 1);
+    limit(book, 4, Side::Buy, 9800, 1);
+    limit(book, 5, Side::Buy, 9900, 1, TimeInForce::GoodForDay);
+    limit(book, 6, Side::Buy, -1, 1); // negative prices are ordinary prices
+    CHECK((ids(book, Side::Sell) == std::vector<OrderId>{2, 3, 1}));
+    CHECK((ids(book, Side::Buy) == std::vector<OrderId>{5, 4, 6}));
+    auto firstTwo = book.orders(Side::Sell, 2);
+    CHECK(firstTwo.size() == 2 && firstTwo[0].id == 2 && firstTwo[1].id == 3);
+    CHECK(book.orders(Side::Buy, 0).empty());
+    auto allBids = book.orders(Side::Buy);
+    CHECK(allBids.size() == 3 && allBids[0].tif == TimeInForce::GoodForDay && allBids[2].price == -1);
+    CHECK(!book.findOrder(999).has_value());
+    CHECK(!book.findOrder(std::numeric_limits<OrderId>::max()).has_value());
+}
+
 template <typename Engine>
 void runAll(const char* name) {
     currentEngine = name;
@@ -417,26 +690,37 @@ void runAll(const char* name) {
     test_trade_executes_at_resting_price<Engine>();
     test_unfilled_remainder_rests_at_limit_price<Engine>();
     test_depth_aggregates_levels_best_first<Engine>();
+    test_ask_levels_truncate_to_depth<Engine>();
     test_cancel_order<Engine>();
     test_cancel_keeps_rest_of_queue_in_order<Engine>();
+    test_cancel_and_reduce_unusual_ids<Engine>();
     test_market_order_sweeps_and_never_rests<Engine>();
     test_market_order_on_empty_book<Engine>();
+    test_market_order_with_resting_id_is_rejected<Engine>();
     test_reduce_order<Engine>();
     test_reduce_keeps_time_priority<Engine>();
-    test_fill_and_kill_drops_remainder<Engine>();
-    test_fill_and_kill_zero_liquidity<Engine>();
-    test_fill_or_kill_rejects_if_insufficient<Engine>();
-    test_fill_or_kill_ignores_liquidity_beyond_limit<Engine>();
-    test_fill_or_kill_fills_across_multiple_levels<Engine>();
-    test_good_for_day_pruned_by_advance_only_gfd<Engine>();
-    test_good_for_day_already_gone_is_harmless<Engine>();
-    test_good_for_day_survives_partial_fill_then_gets_pruned<Engine>();
+    test_reduce_partially_filled_order<Engine>();
+    test_trade_sequences_strictly_increase<Engine>();
+    for (Side s : {Side::Buy, Side::Sell}) {
+        test_fill_and_kill_drops_remainder<Engine>(s);
+        test_fill_and_kill_zero_liquidity<Engine>(s);
+        test_fill_or_kill_rejects_if_insufficient<Engine>(s);
+        test_fill_or_kill_ignores_liquidity_beyond_limit<Engine>(s);
+        test_fill_or_kill_fills_across_multiple_levels<Engine>(s);
+        test_fill_or_kill_exact_liquidity_boundary<Engine>(s);
+        test_good_for_day_pruned_by_advance_only_gfd<Engine>(s);
+        test_good_for_day_already_gone_is_harmless<Engine>(s);
+        test_good_for_day_survives_partial_fill_then_gets_pruned<Engine>(s);
+        test_good_for_day_does_not_prune_reused_id<Engine>(s);
+        test_good_for_day_reused_id_that_is_also_gfd_is_pruned_once<Engine>(s);
+    }
+    test_advance_day_twice<Engine>();
     test_duplicate_resting_id_is_rejected<Engine>();
     test_id_can_be_reused_after_fill_or_cancel<Engine>();
     test_zero_quantity_is_rejected<Engine>();
-    test_good_for_day_does_not_prune_reused_id<Engine>();
-    test_good_for_day_reused_id_that_is_also_gfd_is_pruned_once<Engine>();
     test_huge_depth_request_is_safe<Engine>();
+    test_l3_queue_order_survives_fill_reduce_cancel_and_reuse<Engine>();
+    test_l3_orders_best_price_first_on_both_sides<Engine>();
 }
 
 // ---- FastOrderBook-only behaviour ----------------------------------------
@@ -451,14 +735,14 @@ void test_fast_published_touch_mirrors_best_prices() {
     CHECK(book.publishedBestAsk() == 10100);
     CHECK(book.cancelOrder(2));
     CHECK(book.publishedBestAsk() == FastOrderBook::kNoPrice);
+    (void)book.addLimitOrder(3, Side::Sell, 10100, 5);
+    (void)book.addLimitOrder(4, Side::Sell, 10200, 5);
+    (void)book.addMarketOrder(5, Side::Buy, 5);
+    CHECK(book.publishedBestAsk() == 10200 && book.bestAsk() == 10200);
 }
 
 void test_fast_bounds_checking() {
     FastOrderBook book("TEST", 100, 1000, 16, 100);
-    auto throwsOutOfRange = [](auto&& fn) {
-        try { fn(); } catch (const std::out_of_range&) { return true; } catch (...) { return false; }
-        return false;
-    };
     CHECK(throwsOutOfRange([&] { (void)book.addLimitOrder(1, Side::Buy, 1000, 1); })); // max is exclusive
     CHECK(throwsOutOfRange([&] { (void)book.addLimitOrder(1, Side::Buy, 99, 1); }));
     CHECK(throwsOutOfRange([&] { (void)book.addLimitOrder(100, Side::Buy, 500, 1); })); // id >= maxOrderId
@@ -468,12 +752,300 @@ void test_fast_bounds_checking() {
     (void)book.addLimitOrder(2, Side::Sell, 999, 1);
     CHECK(book.bestBid() == 100 && book.bestAsk() == 999);
     CHECK(!book.cancelOrder(5000)); // out-of-range id is just "unknown"
+    CHECK(book.maxOrderId() == 100);
+    CHECK(!book.findOrder(book.maxOrderId()).has_value());
+    CHECK(!book.findOrder(std::numeric_limits<OrderId>::max()).has_value());
+    CHECK(book.findOrder(1).has_value());
+    CHECK(invariantsHold(book));
 }
 
 void test_fast_rejects_empty_price_range() {
     bool threw = false;
     try { FastOrderBook book("TEST", 100, 100); } catch (const std::invalid_argument&) { threw = true; }
     CHECK(threw);
+}
+
+// minPrice != 0: a buy one tick below a resting sell must not match, and the
+// trade price is the resting price (not an index).
+void test_fast_nonzero_min_price_matching() {
+    FastOrderBook book("T", 100, 1000, 16, 100);
+    (void)book.addLimitOrder(1, Side::Sell, 500, 5);
+    auto none = toVec(book.addLimitOrder(2, Side::Buy, 499, 5));
+    CHECK(none.empty());
+    CHECK(book.bestBid() == 499 && book.bestAsk() == 500);
+    auto trades = toVec(book.addLimitOrder(3, Side::Buy, 500, 5));
+    CHECK(trades.size() == 1 && trades[0].price == 500 && trades[0].restingOrderId == 1);
+    CHECK(invariantsHold(book));
+}
+
+// Ladder [-64, 66): 130 levels, so the bitmaps span three 64-bit words.
+// Orders sit on both ladder edges and on both sides of each word boundary.
+void test_fast_ladder_edges_and_word_boundaries() {
+    FastOrderBook book("EDGE", -64, 66, 4, 100);
+    // index i has price -64 + i
+    const Price p0 = -64, p63 = -1, p64 = 0, p127 = 63, p128 = 64, pLast = 65;
+    (void)book.addLimitOrder(1, Side::Buy, p0, 1);
+    (void)book.addLimitOrder(2, Side::Buy, p63, 2);
+    (void)book.addLimitOrder(3, Side::Sell, p64, 3);
+    (void)book.addLimitOrder(4, Side::Sell, p127, 4);
+    (void)book.addLimitOrder(5, Side::Sell, p128, 5);
+    (void)book.addLimitOrder(6, Side::Sell, pLast, 6);
+    CHECK(invariantsHold(book));
+    CHECK(book.bestBid() == p63 && book.bestAsk() == p64 && book.spread() == 1);
+    auto asks = book.askLevels(10);
+    CHECK(asks.size() == 4 && asks[0].price == p64 && asks[1].price == p127 && asks[2].price == p128
+          && asks[3].price == pLast);
+    auto bids = book.bidLevels(10);
+    CHECK(bids.size() == 2 && bids[0].price == p63 && bids[1].price == p0);
+
+    // Sweep the ask side across both word boundaries up to index 128.
+    auto sweep = toVec(book.addLimitOrder(7, Side::Buy, p128, 3 + 4 + 5 + 1));
+    CHECK(sweep.size() == 3 && sweep[0].price == p64 && sweep[1].price == p127 && sweep[2].price == p128);
+    CHECK(book.bestBid() == p128 && book.bestAsk() == pLast); // remainder 1 rests at index 128
+    CHECK(book.publishedBestBid() == p128 && book.publishedBestAsk() == pLast);
+    CHECK(invariantsHold(book));
+
+    // Sweep the bid side down across the boundaries to the bottom edge.
+    auto down = toVec(book.addMarketOrder(8, Side::Sell, 1 + 2 + 1));
+    CHECK(down.size() == 3 && down[0].price == p128 && down[1].price == p63 && down[2].price == p0);
+    CHECK(!book.bestBid().has_value() && book.bestAsk() == pLast);
+    CHECK(book.publishedBestBid() == FastOrderBook::kNoPrice);
+    CHECK(invariantsHold(book));
+
+    // A sell at the very bottom edge and a buy at the very top edge.
+    (void)book.addLimitOrder(9, Side::Sell, p0, 1);
+    CHECK(book.bestAsk() == p0);
+    auto top = toVec(book.addLimitOrder(10, Side::Buy, pLast, 7));
+    CHECK(top.size() == 2 && top[0].price == p0 && top[1].price == pLast);
+    CHECK(book.orderCount() == 0);
+    CHECK(invariantsHold(book));
+}
+
+} // namespace
+
+// ---- invariant checker: corrupt private state, expect the right complaint ----
+
+namespace orderbook {
+
+struct InvariantTestAccess {
+    static auto& bids(OrderBook& b) { return b.bids_; }
+    static auto& asks(OrderBook& b) { return b.asks_; }
+    static auto& locations(OrderBook& b) { return b.orderLocations_; }
+    static auto& goodForDay(OrderBook& b) { return b.goodForDayOrders_; }
+
+    static auto& levels(FastOrderBook& b) { return b.levels_; }
+    static auto& bidBits(FastOrderBook& b) { return b.bidOccupied_; }
+    static auto& askBits(FastOrderBook& b) { return b.askOccupied_; }
+    static auto& pool(FastOrderBook& b) { return b.pool_; }
+    static auto& freeList(FastOrderBook& b) { return b.freeList_; }
+    static auto& idToSlot(FastOrderBook& b) { return b.idToSlot_; }
+    static size_t& activeOrders(FastOrderBook& b) { return b.activeOrders_; }
+    static auto& goodForDay(FastOrderBook& b) { return b.goodForDayOrders_; }
+    static auto& bidHint(FastOrderBook& b) { return b.bidHint_; }
+    static size_t index(const FastOrderBook& b, Price p) { return b.index(p); }
+    static void publish(FastOrderBook& b, Price bid, Price ask) {
+        b.published_.bid.store(bid);
+        b.published_.ask.store(ask);
+    }
+
+    // Puts an order into the book without matching, keeping every structure
+    // consistent -- so the only thing wrong afterwards is what the order
+    // itself implies (e.g. a crossed book).
+    static void forceRest(OrderBook& b, const Order& o) {
+        auto& queue = o.side == Side::Buy ? b.bids_[o.price] : b.asks_[o.price];
+        queue.push_back(o);
+        auto& loc = b.orderLocations_[o.id];
+        loc.side = o.side;
+        loc.price = o.price;
+        loc.it = std::prev(queue.end());
+    }
+    static void forceRest(FastOrderBook& b, const Order& o) {
+        const int32_t slot = b.allocNode(o);
+        if (o.side == Side::Buy) b.pushBack(b.index(o.price), slot, b.bidOccupied_, true);
+        else b.pushBack(b.index(o.price), slot, b.askOccupied_, false);
+        b.idToSlot_[o.id] = slot;
+        b.activeOrders_ += 1;
+        b.publishTouch();
+    }
+};
+
+} // namespace orderbook
+
+namespace {
+
+using Access = orderbook::InvariantTestAccess;
+
+// Runs checkInvariants(full) and returns the message, or "" if it passed.
+template <typename Engine>
+std::string invariantMessage(const Engine& b, bool full = true) {
+    try {
+        b.checkInvariants(full);
+    } catch (const std::logic_error& e) {
+        return e.what();
+    }
+    return "";
+}
+
+bool mentions(const std::string& message, const char* tag) { return message.find(tag) != std::string::npos; }
+
+#define CHECK_VIOLATION(book, tag)                                                            \
+    do {                                                                                      \
+        const std::string message_ = invariantMessage(book);                                  \
+        CHECK(mentions(message_, tag));                                                       \
+        if (!mentions(message_, tag)) std::cerr << "  got: '" << message_ << "'\n";           \
+    } while (0)
+
+// Builds a small valid book, checks it passes, then hands it to `corrupt`.
+template <typename Fn>
+void withRefBook(Fn&& corrupt) {
+    OrderBook b("INV");
+    (void)b.addLimitOrder(1, Side::Buy, 100, 10);
+    (void)b.addLimitOrder(2, Side::Buy, 100, 20);
+    (void)b.addLimitOrder(3, Side::Buy, 99, 30, TimeInForce::GoodForDay);
+    (void)b.addLimitOrder(4, Side::Sell, 105, 40);
+    CHECK(invariantMessage(b).empty());
+    corrupt(b);
+}
+
+void test_reference_invariants() {
+    currentEngine = "OrderBook invariants";
+    withRefBook([](OrderBook& b) {
+        Access::bids(b)[50]; // an empty level
+        CHECK_VIOLATION(b, "R1:");
+    });
+    withRefBook([](OrderBook& b) {
+        Access::bids(b).begin()->second.front().quantity = 0;
+        CHECK_VIOLATION(b, "R2:");
+    });
+    withRefBook([](OrderBook& b) {
+        Access::asks(b).begin()->second.front().side = Side::Buy;
+        CHECK_VIOLATION(b, "R2:");
+    });
+    withRefBook([](OrderBook& b) {
+        auto& queue = Access::bids(b).begin()->second; // ids 1, 2 at 100
+        queue.front().sequence = queue.back().sequence + 1;
+        CHECK_VIOLATION(b, "R3:");
+    });
+    withRefBook([](OrderBook& b) {
+        Access::locations(b)[2].price = 101;
+        CHECK_VIOLATION(b, "R4:");
+    });
+    withRefBook([](OrderBook& b) {
+        Access::locations(b)[2].it = Access::locations(b)[1].it;
+        CHECK_VIOLATION(b, "R4:");
+    });
+    withRefBook([](OrderBook& b) {
+        Access::locations(b)[77] = Access::locations(b)[1]; // a ghost entry
+        CHECK_VIOLATION(b, "R5:");
+    });
+    withRefBook([](OrderBook& b) {
+        Access::forceRest(b, Order{9, Side::Sell, OrderType::Limit, TimeInForce::GoodTillCancel, 100, 1, 1000});
+        CHECK_VIOLATION(b, "R6:");
+    });
+    withRefBook([](OrderBook& b) {
+        Access::goodForDay(b).clear();
+        CHECK_VIOLATION(b, "R7:");
+    });
+}
+
+// [-64, 66): 130 levels, so the last bitmap word has padding bits.
+template <typename Fn>
+void withFastBook(Fn&& corrupt) {
+    FastOrderBook b("INV", -64, 66, 4, 100);
+    (void)b.addLimitOrder(1, Side::Buy, 0, 10);  // index 64
+    (void)b.addLimitOrder(2, Side::Buy, 0, 20);
+    (void)b.addLimitOrder(3, Side::Buy, 0, 30);
+    (void)b.addLimitOrder(4, Side::Buy, -10, 5, TimeInForce::GoodForDay); // index 54
+    (void)b.addLimitOrder(5, Side::Sell, 10, 40); // index 74
+    (void)b.addLimitOrder(6, Side::Sell, 20, 1);
+    (void)b.addLimitOrder(7, Side::Buy, -20, 1);
+    CHECK(b.cancelOrder(7)); // leaves one slot on the free list
+    CHECK(invariantMessage(b).empty());
+    corrupt(b);
+}
+
+void test_fast_invariants() {
+    currentEngine = "FastOrderBook invariants";
+    const auto idx = [](const FastOrderBook& b, Price p) { return Access::index(b, p); };
+
+    withFastBook([](FastOrderBook& b) {
+        Access::bidBits(b).back() |= uint64_t{1} << 5; // index 133 >= 130 levels
+        CHECK_VIOLATION(b, "F1:");
+    });
+    withFastBook([&](FastOrderBook& b) {
+        const size_t i = idx(b, 0);
+        Access::askBits(b)[i / 64] |= uint64_t{1} << (i % 64);
+        CHECK_VIOLATION(b, "F2:");
+    });
+    withFastBook([&](FastOrderBook& b) {
+        Access::levels(b)[idx(b, 0)].totalQty += 1;
+        CHECK_VIOLATION(b, "F3: totalQty");
+    });
+    withFastBook([&](FastOrderBook& b) {
+        auto& lvl = Access::levels(b)[idx(b, 0)];
+        Access::pool(b)[static_cast<size_t>(Access::pool(b)[static_cast<size_t>(lvl.head)].next)].prev = -1;
+        CHECK_VIOLATION(b, "F3: prev link");
+    });
+    withFastBook([&](FastOrderBook& b) {
+        // Unlink the middle node of three without fixing the count.
+        auto& pool = Access::pool(b);
+        auto& lvl = Access::levels(b)[idx(b, 0)];
+        const int32_t head = lvl.head;
+        const int32_t middle = pool[static_cast<size_t>(head)].next;
+        const int32_t last = pool[static_cast<size_t>(middle)].next;
+        pool[static_cast<size_t>(head)].next = last;
+        pool[static_cast<size_t>(last)].prev = head;
+        CHECK_VIOLATION(b, "F3: orderCount");
+    });
+    withFastBook([&](FastOrderBook& b) {
+        Access::levels(b)[idx(b, 0)].tail = Access::levels(b)[idx(b, 0)].head;
+        CHECK_VIOLATION(b, "F3: tail");
+    });
+    withFastBook([](FastOrderBook& b) {
+        Access::idToSlot(b)[2] = Access::idToSlot(b)[1];
+        CHECK_VIOLATION(b, "F3: idToSlot_");
+    });
+    withFastBook([](FastOrderBook& b) {
+        Access::activeOrders(b) += 1;
+        CHECK_VIOLATION(b, "F4:");
+    });
+    withFastBook([](FastOrderBook& b) {
+        Access::idToSlot(b)[50] = Access::freeList(b).back(); // id points at a dead slot
+        CHECK_VIOLATION(b, "F4:");
+    });
+    withFastBook([](FastOrderBook& b) {
+        Access::pool(b).push_back(Access::pool(b).back()); // a slot nobody owns
+        CHECK_VIOLATION(b, "F5: pool leak");
+    });
+    withFastBook([](FastOrderBook& b) {
+        Access::freeList(b).push_back(Access::idToSlot(b)[1]);
+        CHECK_VIOLATION(b, "F5: free list holds live slot");
+    });
+    withFastBook([](FastOrderBook& b) {
+        Access::freeList(b).push_back(Access::freeList(b).back());
+        CHECK_VIOLATION(b, "F5:");
+    });
+    withFastBook([&](FastOrderBook& b) {
+        Access::bidHint(b) = idx(b, -5); // below the real best bid at 0
+        CHECK_VIOLATION(b, "F6:");
+    });
+    withFastBook([](FastOrderBook& b) {
+        Access::publish(b, 1, 10); // best bid is 0
+        CHECK_VIOLATION(b, "F7:");
+    });
+    withFastBook([](FastOrderBook& b) {
+        Access::forceRest(b, Order{9, Side::Sell, OrderType::Limit, TimeInForce::GoodTillCancel, -1, 1, 1000});
+        CHECK_VIOLATION(b, "F8:");
+    });
+    withFastBook([](FastOrderBook& b) {
+        Access::goodForDay(b).clear();
+        CHECK_VIOLATION(b, "F9:");
+    });
+    withFastBook([&](FastOrderBook& b) {
+        Access::levels(b)[idx(b, 30)].totalQty = 7; // unoccupied level
+        CHECK(invariantMessage(b, false).empty()); // only the full scan looks there
+        CHECK_VIOLATION(b, "F10:");
+    });
 }
 
 } // namespace
@@ -486,6 +1058,11 @@ int main() {
     test_fast_published_touch_mirrors_best_prices();
     test_fast_bounds_checking();
     test_fast_rejects_empty_price_range();
+    test_fast_nonzero_min_price_matching();
+    test_fast_ladder_edges_and_word_boundaries();
+
+    test_reference_invariants();
+    test_fast_invariants();
 
     if (failures == 0) {
         std::cout << "unit tests: all " << checks << " checks passed\n";

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <functional>
+#include <limits>
 #include <list>
 #include <map>
 #include <optional>
@@ -113,7 +114,44 @@ public:
     size_t orderCount() const { return orderLocations_.size(); }
     const std::string& symbol() const { return symbol_; }
 
+    // ---- read-only per-order (L3) view ------------------------------------
+
+    // A copy of the resting order with this id (type is always Limit and
+    // quantity is the remaining quantity), or nullopt if no order with this
+    // id is resting.
+    std::optional<Order> findOrder(OrderId id) const noexcept;
+
+    // Calls f(const Order&) for every resting order on one side, best price
+    // first and FIFO (arrival order) within a price level -- exactly the
+    // order in which an incoming order would match them. f must not mutate
+    // the book: doing so is undefined behaviour, just like using an iterator
+    // after the container it points into has been modified.
+    template <typename F>
+    void forEachOrder(Side side, F&& f) const {
+        if (side == Side::Buy) {
+            for (const auto& level : bids_) for (const Order& o : level.second) f(o);
+        } else {
+            for (const auto& level : asks_) for (const Order& o : level.second) f(o);
+        }
+    }
+
+    // Convenience wrapper over the same traversal: copies at most maxOrders
+    // orders of one side, in forEachOrder's order.
+    std::vector<Order> orders(Side side, size_t maxOrders = std::numeric_limits<size_t>::max()) const;
+
+    // Verifies every internal invariant of the book and throws
+    // std::logic_error naming the first violated one ("R1".."R7") and where
+    // it was found. O(orders); fullLevelScan is accepted for symmetry with
+    // FastOrderBook and has no extra effect here. Always compiled; when
+    // ORDERBOOK_CHECK_INVARIANTS is defined while building the library,
+    // every mutating public method also calls it before returning.
+    void checkInvariants(bool fullLevelScan = false) const;
+
 private:
+    // Test-only backdoor used to corrupt private state on purpose and check
+    // that checkInvariants() notices. Declared here, defined only in tests.
+    friend struct InvariantTestAccess;
+
     struct OrderLocation {
         Side side;
         Price price;

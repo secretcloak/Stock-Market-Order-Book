@@ -1,9 +1,18 @@
 #include "orderbook/order_book.h"
 
-#include <algorithm>   // std::min
+#include <algorithm>   // std::min, std::sort, std::binary_search
 #include <iterator>    // std::prev
-#include <stdexcept>   // std::invalid_argument
-#include <utility>     // std::move
+#include <stdexcept>   // std::invalid_argument, std::logic_error
+#include <string>      // std::to_string
+#include <utility>     // std::move, std::pair
+
+// With ORDERBOOK_CHECK_INVARIANTS defined, every mutating public method
+// re-verifies the whole book before it returns (debug/fuzz builds only).
+#ifdef ORDERBOOK_CHECK_INVARIANTS
+#define ORDERBOOK_VERIFY_INVARIANTS() checkInvariants(false)
+#else
+#define ORDERBOOK_VERIFY_INVARIANTS() ((void)0)
+#endif
 
 namespace orderbook {
 
@@ -88,6 +97,7 @@ std::vector<Trade> OrderBook::addLimitOrder(OrderId id, Side side, Price price, 
     validateNewOrder(id, quantity);
 
     if (tif == TimeInForce::FillOrKill && !canFullyFill(side, price, quantity)) {
+        ORDERBOOK_VERIFY_INVARIANTS();
         return {}; // rejected outright -- book is untouched, no partial fill
     }
 
@@ -113,18 +123,22 @@ std::vector<Trade> OrderBook::addLimitOrder(OrderId id, Side side, Price price, 
         }
     }
 
+    ORDERBOOK_VERIFY_INVARIANTS();
     return trades;
 }
 
 std::vector<Trade> OrderBook::addMarketOrder(OrderId id, Side side, Quantity quantity) {
     validateNewOrder(id, quantity);
     Order order{id, side, OrderType::Market, TimeInForce::FillAndKill, 0, quantity, ++nextSequence_};
-    return match(order); // unmatched remainder is dropped, never rests
+    auto trades = match(order); // unmatched remainder is dropped, never rests
+    ORDERBOOK_VERIFY_INVARIANTS();
+    return trades;
 }
 
 bool OrderBook::cancelOrder(OrderId id) {
     auto locIt = orderLocations_.find(id);
     if (locIt == orderLocations_.end()) {
+        ORDERBOOK_VERIFY_INVARIANTS();
         return false;
     }
 
@@ -144,21 +158,25 @@ bool OrderBook::cancelOrder(OrderId id) {
     }
 
     orderLocations_.erase(locIt);
+    ORDERBOOK_VERIFY_INVARIANTS();
     return true;
 }
 
 bool OrderBook::reduceOrder(OrderId id, Quantity newQuantity) {
     auto locIt = orderLocations_.find(id);
     if (locIt == orderLocations_.end()) {
+        ORDERBOOK_VERIFY_INVARIANTS();
         return false;
     }
 
     Order& order = *locIt->second.it;
     if (newQuantity == 0 || newQuantity >= order.quantity) {
+        ORDERBOOK_VERIFY_INVARIANTS();
         return false;
     }
 
     order.quantity = newQuantity;
+    ORDERBOOK_VERIFY_INVARIANTS();
     return true;
 }
 
@@ -176,6 +194,7 @@ size_t OrderBook::advanceToNextDay() {
     }
     goodForDayOrders_.clear();
     ++currentDay_;
+    ORDERBOOK_VERIFY_INVARIANTS();
     return pruned;
 }
 
@@ -240,6 +259,103 @@ bool OrderBook::canFullyFill(Side side, Price price, Quantity quantity) const {
         }
     }
     return false;
+}
+
+// ---- read-only per-order (L3) view -----------------------------------------
+
+std::optional<Order> OrderBook::findOrder(OrderId id) const noexcept {
+    auto locIt = orderLocations_.find(id);
+    if (locIt == orderLocations_.end()) return std::nullopt;
+    return *locIt->second.it;
+}
+
+std::vector<Order> OrderBook::orders(Side side, size_t maxOrders) const {
+    std::vector<Order> result;
+    auto collect = [&](const auto& sideMap) {
+        for (const auto& level : sideMap) {
+            for (const Order& o : level.second) {
+                if (result.size() >= maxOrders) return;
+                result.push_back(o);
+            }
+        }
+    };
+    if (side == Side::Buy) collect(bids_); else collect(asks_);
+    return result;
+}
+
+// ---- invariant checker ------------------------------------------------------
+
+namespace {
+
+[[noreturn]] void invariantFailure(const std::string& what) {
+    throw std::logic_error("OrderBook::checkInvariants: " + what);
+}
+
+const char* sideName(Side s) { return s == Side::Buy ? "bid" : "ask"; }
+
+} // namespace
+
+void OrderBook::checkInvariants(bool /*fullLevelScan*/) const {
+    size_t ordersInLevels = 0;
+
+    auto checkSide = [&](const auto& sideMap, Side side) {
+        for (const auto& [price, queue] : sideMap) {
+            auto where = [&] { return std::string(sideName(side)) + " level " + std::to_string(price); };
+            if (queue.empty()) invariantFailure("R1: empty " + where() + " left in the map");
+
+            bool first = true;
+            Sequence lastSequence = 0;
+            for (auto it = queue.begin(); it != queue.end(); ++it) {
+                const Order& o = *it;
+                auto at = [&] { return " (order " + std::to_string(o.id) + " at " + where() + ")"; };
+                if (o.side != side) invariantFailure("R2: order side does not match its map" + at());
+                if (o.price != price) invariantFailure("R2: order price " + std::to_string(o.price) + " != level key" + at());
+                if (o.quantity == 0) invariantFailure("R2: resting order with zero quantity" + at());
+                if (o.type != OrderType::Limit) invariantFailure("R2: resting order is not a limit order" + at());
+                if (!first && o.sequence <= lastSequence) {
+                    invariantFailure("R3: sequence " + std::to_string(o.sequence) + " not above previous "
+                                     + std::to_string(lastSequence) + at());
+                }
+                first = false;
+                lastSequence = o.sequence;
+
+                auto locIt = orderLocations_.find(o.id);
+                if (locIt == orderLocations_.end()) invariantFailure("R4: order missing from orderLocations_" + at());
+                const OrderLocation& loc = locIt->second;
+                if (loc.side != side || loc.price != price || loc.it != it) {
+                    invariantFailure("R4: orderLocations_ entry does not point at the order" + at());
+                }
+                ++ordersInLevels;
+            }
+        }
+    };
+    checkSide(bids_, Side::Buy);
+    checkSide(asks_, Side::Sell);
+
+    if (ordersInLevels != orderLocations_.size()) {
+        invariantFailure("R5: " + std::to_string(ordersInLevels) + " orders in levels but orderLocations_ has "
+                         + std::to_string(orderLocations_.size()) + " entries");
+    }
+
+    if (!bids_.empty() && !asks_.empty() && bids_.begin()->first >= asks_.begin()->first) {
+        invariantFailure("R6: crossed book, best bid " + std::to_string(bids_.begin()->first) + " >= best ask "
+                         + std::to_string(asks_.begin()->first));
+    }
+
+    // R7: every resting GoodForDay order must be registered for pruning with
+    // its own sequence (a stale entry for a reused id does not count).
+    std::vector<std::pair<OrderId, Sequence>> registered;
+    registered.reserve(goodForDayOrders_.size());
+    for (const GoodForDayEntry& e : goodForDayOrders_) registered.emplace_back(e.id, e.sequence);
+    std::sort(registered.begin(), registered.end());
+    for (const auto& [id, loc] : orderLocations_) {
+        const Order& o = *loc.it;
+        if (o.tif == TimeInForce::GoodForDay
+            && !std::binary_search(registered.begin(), registered.end(), std::make_pair(id, o.sequence))) {
+            invariantFailure("R7: resting GoodForDay order " + std::to_string(id) + " (sequence "
+                             + std::to_string(o.sequence) + ") is not registered for advanceToNextDay");
+        }
+    }
 }
 
 } // namespace orderbook

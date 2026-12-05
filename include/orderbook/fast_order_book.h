@@ -103,7 +103,52 @@ public:
     Price publishedBestBid() const { return published_.bid.load(std::memory_order_acquire); }
     Price publishedBestAsk() const { return published_.ask.load(std::memory_order_acquire); }
 
+    // ---- read-only per-order (L3) view ------------------------------------
+    // Same contract as the OrderBook functions of the same names.
+
+    // Ids are valid in [0, maxOrderId()).
+    size_t maxOrderId() const noexcept { return idToSlot_.size(); }
+
+    // nullopt if the id is not resting, including any id >= maxOrderId().
+    // Never throws.
+    std::optional<Order> findOrder(OrderId id) const noexcept;
+
+    // Best price first, FIFO within a level. f must not mutate the book
+    // (undefined behaviour, like iterator invalidation).
+    template <typename F>
+    void forEachOrder(Side side, F&& f) const {
+        if (side == Side::Buy) {
+            for (auto idx = bestBidIndex(); idx;
+                 idx = (*idx == 0) ? std::nullopt : highestSetBitFrom(bidOccupied_, *idx - 1)) {
+                for (int32_t s = levels_[*idx].head; s != -1; s = pool_[static_cast<size_t>(s)].next) {
+                    f(pool_[static_cast<size_t>(s)].order);
+                }
+            }
+        } else {
+            for (auto idx = bestAskIndex(); idx; idx = lowestSetBitFrom(askOccupied_, *idx + 1)) {
+                for (int32_t s = levels_[*idx].head; s != -1; s = pool_[static_cast<size_t>(s)].next) {
+                    f(pool_[static_cast<size_t>(s)].order);
+                }
+            }
+        }
+    }
+
+    std::vector<Order> orders(Side side, size_t maxOrders = std::numeric_limits<size_t>::max()) const;
+
+    // Verifies every internal invariant ("F1".."F10") and throws
+    // std::logic_error naming the first violated one and its location
+    // (level / slot / id). O(levels/64 + pool + maxOrderId) by default;
+    // fullLevelScan additionally checks that every unoccupied level is clean,
+    // which is O(levels). Does not modify the best-price hints, so it cannot
+    // hide a stale one. Always compiled; when ORDERBOOK_CHECK_INVARIANTS is
+    // defined while building the library, every mutating public method calls
+    // checkInvariants(false) before returning.
+    void checkInvariants(bool fullLevelScan = false) const;
+
 private:
+    // Test-only backdoor, see OrderBook.
+    friend struct InvariantTestAccess;
+
     struct PriceLevel {
         Quantity totalQty  = 0;
         uint32_t orderCount = 0;

@@ -21,6 +21,8 @@
 //   reduce <id> <qty>         shrink a resting order to <qty>, keeping its queue priority
 //   advanceday                end the trading day (prunes gfd orders)
 //   book [depth]              redraw the book (default depth 8)
+//   orders [n]                list resting orders one by one, in matching
+//                             order (default: up to 20 per side)
 //   trades [n]                show the last n trades (default 10)
 //   help                      show the command list
 //   quit / exit               leave
@@ -212,6 +214,31 @@ void printBook(const Engine& book, size_t depth, bool useColor) {
     }
 }
 
+// Per-order (L3) view: every resting order, in the order an incoming order
+// would match it (best price first, then arrival order within a price).
+template <typename Engine>
+void printOrders(const Engine& book, size_t perSide, bool useColor) {
+    auto printSide = [&](Side side, const char* title, const char* code) {
+        auto orders = book.orders(side, perSide);
+        std::cout << wrap(title, Ansi::Bold, useColor) << "\n";
+        if (orders.empty()) {
+            std::cout << "  (none)\n";
+            return;
+        }
+        std::cout << field("ID", 10) << field("PRICE", 12) << field("QTY", 10) << field("TIF", 6) << field("SEQ", 10)
+                  << "\n";
+        for (const Order& o : orders) {
+            std::cout << wrap(field(o.id, 10) + priceField(o.price, 12) + field(o.quantity, 10)
+                                  + field(tifName(o.tif), 6) + field(o.sequence, 10),
+                              code, useColor)
+                      << "\n";
+        }
+    };
+    std::cout << "\n";
+    printSide(Side::Sell, "ASKS (best first)", Ansi::Red);
+    printSide(Side::Buy, "BIDS (best first)", Ansi::Green);
+}
+
 void printTrade(const Trade& t, bool useColor) {
     std::ostringstream oss;
     oss << "  trade  #" << t.restingOrderId << " x #" << t.incomingOrderId
@@ -237,7 +264,9 @@ void printHelp() {
         "  advanceday            end the trading day -- cancels every\n"
         "                        still-resting gfd order\n"
         "  book [depth]          redraw the book (default depth 8)\n"
-        "  trades [n]            show the last n trades (default 10)\n"
+        "  orders [n]            list resting orders one by one in matching\n"
+        "                        order (default: up to 20 per side)\n"
+        "  trades [n]           show the last n trades (default 10)\n"
         "  help                  show this message\n"
         "  quit / exit           leave\n";
 }
@@ -276,6 +305,10 @@ void runSession(Engine& book, bool useColor) {
                 size_t depth = defaultDepth, requested;
                 if (iss >> requested && requested > 0) depth = requested;
                 printBook(book, depth, useColor);
+            } else if (cmd == "orders") {
+                size_t perSide = 20, requested;
+                if (iss >> requested && requested > 0) perSide = requested;
+                printOrders(book, perSide, useColor);
             } else if (cmd == "trades") {
                 size_t n = 10, requested;
                 if (iss >> requested && requested > 0) n = requested;
