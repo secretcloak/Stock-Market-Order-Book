@@ -457,7 +457,7 @@ void test_removals_do_not_allocate() {
         CHECK(b.modifyOrder(5, 105, 4));
         CHECK(b.modifyOrder(5, 105, 4));
         CHECK(!b.modifyOrder(1, 101, 4));
-        if (kExactCounts) CHECK(alloc::count == 0);
+        if constexpr (kExactCounts) CHECK(alloc::count == 0);
     }
 }
 
@@ -508,11 +508,11 @@ void test_depth_allocates_exactly_what_it_returns() {
                                       : b.askLevels(std::numeric_limits<size_t>::max());
         CHECK(levels.size() == 1);
         CHECK(alloc::atLeast == 1 && alloc::bigCount == 0);
-        if (kExactCounts) CHECK(alloc::count == 1 && alloc::lastSize == sizeof(BookLevel));
+        if constexpr (kExactCounts) CHECK(alloc::count == 1 && alloc::lastSize == sizeof(BookLevel));
         alloc::reset();
         const auto none = side == 0 ? b.bidLevels(0) : b.askLevels(0);
         CHECK(none.empty() && alloc::atLeast == 0);
-        if (kExactCounts) CHECK(alloc::count == 0);
+        if constexpr (kExactCounts) CHECK(alloc::count == 0);
     }
     alloc::atLeastSize = 0;
 }
@@ -531,7 +531,7 @@ int main() {
 
     std::cout << "alloc failure test: " << totals.scenarios << " scenarios, " << totals.injections
               << " injected allocation failures";
-    if (kHookAllocates) std::cout << " (" << totals.absorbed << " absorbed by the invariant hook)";
+    if constexpr (kHookAllocates) std::cout << " (" << totals.absorbed << " absorbed by the invariant hook)";
     if (failures == 0) {
         std::cout << ", all " << checks << " checks passed\n";
         return 0;

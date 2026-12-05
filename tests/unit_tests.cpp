@@ -524,6 +524,13 @@ void test_fill_or_kill_rejects_if_insufficient(Side s) {
     CHECK(sameOrders(l3(book), before));
     auto levels = s == Side::Buy ? book.askLevels(1) : book.bidLevels(1);
     CHECK(levels.size() == 1 && levels[0].totalQuantity == 5);
+    CHECK(book.lastExecution().status == ExecutionStatus::Killed);
+    // The killed order used no sequence number: the next order gets the one
+    // right after order 1's.
+    limit(book, 3, s, s == Side::Buy ? 9000 : 11000, 1);
+    auto first = book.findOrder(1);
+    auto third = book.findOrder(3);
+    CHECK(first.has_value() && third.has_value() && third->sequence == first->sequence + 1);
 }
 
 // For s == Sell this is the "bids 10000x5 and 9900x50, FOK sell 10000x10"

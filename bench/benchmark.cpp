@@ -410,8 +410,8 @@ inline void apply(B& b, const Op& op, Sum& s) {
     switch (op.kind) {
         case K::Add:    fold(s, b.addLimitOrder(op.id, op.side, op.price, op.qty, op.tif)); break;
         case K::Market: fold(s, b.addMarketOrder(op.id, op.side, op.qty)); break;
-        case K::Cancel: s.cancels += b.cancelOrder(op.id) ? 1 : 0; break;
-        case K::Reduce: s.cancels += b.reduceOrder(op.id, op.qty) ? 1 : 0; break;
+        case K::Cancel: s.cancels += b.cancelOrder(op.id) ? 1u : 0u; break;
+        case K::Reduce: s.cancels += b.reduceOrder(op.id, op.qty) ? 1u : 0u; break;
         default: break;
     }
 }
