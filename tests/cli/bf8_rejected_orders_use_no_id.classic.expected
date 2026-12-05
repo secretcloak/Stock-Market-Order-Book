@@ -1,12 +1,18 @@
 Commands:
-  buy <price> <qty> [tif]   limit buy,   e.g. buy 100.50 25 fok
-  sell <price> <qty> [tif]  limit sell,  e.g. sell 101.00 10 fak
+  buy <price> <qty> [tif] [post]   limit buy,  e.g. buy 100.50 25 fok
+  sell <price> <qty> [tif] [post]  limit sell, e.g. sell 101.00 10 fak
      tif is gtc (default, rests until filled/canceled), fak/ioc
      (fill what's available now, drop the rest), fok (fill the
      whole order right now or reject it entirely -- never partial),
-     or gfd (rests like gtc, but pruned by 'advanceday')
+     or gfd (rests like gtc, but pruned by 'advanceday').
+     post makes it post-only (gtc/gfd only): if it would trade
+     right away it is rejected instead, e.g. buy 100.50 25 post
   market buy <qty>      market buy,  e.g. market buy 15
   market sell <qty>     market sell, e.g. market sell 15
+  modify <id> <price> <qty>  replace a resting order's price and
+                        remaining qty: a lower qty at the same price
+                        keeps its place in the queue; anything else
+                        moves it to the back and may trade
   cancel <id>           cancel a resting order by id
   reduce <id> <qty>     shrink a resting order to <qty> (keeps its
                         place in the queue)
@@ -16,6 +22,7 @@ Commands:
   orders [n]            list resting orders one by one in matching
                         order (default: up to 20 per side)
   trades [n]            show the last n trades (default 10)
+  last                  execution report of the last order or modify
   help                  show this message
   quit / exit           leave
 Prices are dollars with at most two decimals; ids, quantities and

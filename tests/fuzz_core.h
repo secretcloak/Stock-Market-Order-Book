@@ -12,9 +12,15 @@
 //                     (128-bit) liquidity sums. It shares no code with either
 //                     engine, so it also catches bugs the two engines share.
 //
+// Operations: limit orders (every tif, post-only included, plus invalid
+// post-only FAK/FOK), market orders, cancel, reduce, modifyOrder
+// (cancel-replace) and day rolls.
+//
 // After every operation the harness compares, across all three: the result
-// (trades including Trade::sequence, bool/count results, and the exception
-// type), best bid/ask, spread, order count, current day, FastOrderBook's
+// (trades including Trade::sequence, bool/count results, modifyOrder's
+// engaged/nullopt result, and the exception type), lastExecution() (with
+// operator==, and filled + rested + canceled == the submitted quantity),
+// best bid/ask, spread, order count, current day, FastOrderBook's
 // published touch (publishedTouch() and the single getters), L2 depth at a random depth and at SIZE_MAX (checked
 // against exact sums), the full per-order L3 queues of both sides, findOrder()
 // for every live id plus a few dead ones, and finally checkInvariants() on
@@ -26,6 +32,7 @@
 // between standard libraries), so a failing seed replays identically on any
 // compiler.
 
+#include "orderbook/engine.h"
 #include "orderbook/fast_order_book.h"
 #include "orderbook/order_book.h"
 
@@ -47,10 +54,14 @@
 namespace fuzz {
 
 using orderbook::BookLevel;
+using orderbook::ExecutionReport;
+using orderbook::ExecutionStatus;
 using orderbook::FastOrderBook;
 using orderbook::Order;
 using orderbook::OrderBook;
+using orderbook::OrderEngine;
 using orderbook::OrderId;
+using orderbook::OrderOptions;
 using orderbook::OrderType;
 using orderbook::Price;
 using orderbook::Quantity;
@@ -136,7 +147,7 @@ inline std::string optPrice(const std::optional<Price>& p) { return p ? std::to_
 inline std::string describeOrder(const Order& o) {
     std::ostringstream s;
     s << "{id=" << o.id << " " << sideName(o.side) << " " << (o.type == OrderType::Limit ? "Limit" : "Market") << " "
-      << tifName(o.tif) << " px=" << o.price << " qty=" << o.quantity << " seq=" << o.sequence << "}";
+      << tifName(o.tif) << (o.postOnly ? " post" : "") << " px=" << o.price << " qty=" << o.quantity << " seq=" << o.sequence << "}";
     return s.str();
 }
 
@@ -148,8 +159,28 @@ inline std::string describeTrade(const Trade& t) {
 }
 
 inline bool sameOrder(const Order& a, const Order& b) {
-    return a.id == b.id && a.side == b.side && a.type == b.type && a.tif == b.tif && a.price == b.price
-           && a.quantity == b.quantity && a.sequence == b.sequence;
+    return a.id == b.id && a.side == b.side && a.type == b.type && a.tif == b.tif && a.postOnly == b.postOnly
+           && a.price == b.price && a.quantity == b.quantity && a.sequence == b.sequence;
+}
+
+inline const char* statusName(ExecutionStatus s) {
+    switch (s) {
+        case ExecutionStatus::None:             return "None";
+        case ExecutionStatus::Resting:          return "Resting";
+        case ExecutionStatus::PartiallyFilled:  return "PartiallyFilled";
+        case ExecutionStatus::Filled:           return "Filled";
+        case ExecutionStatus::Canceled:         return "Canceled";
+        case ExecutionStatus::Killed:           return "Killed";
+        case ExecutionStatus::RejectedPostOnly: return "RejectedPostOnly";
+    }
+    return "?";
+}
+
+inline std::string describeReport(const ExecutionReport& r) {
+    std::ostringstream s;
+    s << "{id=" << r.id << " " << statusName(r.status) << " filled=" << r.filled << " rested=" << r.rested
+      << " canceled=" << r.canceled << "}";
+    return s.str();
 }
 
 inline bool sameTrade(const Trade& a, const Trade& b) {
@@ -175,15 +206,23 @@ inline const char* excName(Exc e) {
 struct Outcome {
     Exc exc = Exc::None;
     std::string what;           // exception message, if any
+    bool engaged = true;        // modifyOrder: false for std::nullopt
     std::vector<Trade> trades;  // empty when an exception was thrown
 };
 
+// Runs fn() (a submission returning a trade range, or for modifyOrder an
+// optional one) and records its result or the type of exception it threw.
 template <typename Fn>
 Outcome capture(Fn&& fn) {
     Outcome r;
     try {
-        auto trades = fn();
-        r.trades.assign(trades.begin(), trades.end());
+        auto result = fn();
+        if constexpr (orderbook::OptionalTradeRange<decltype(result)>) {
+            r.engaged = result.has_value();
+            if (result) r.trades.assign(result->begin(), result->end());
+        } else {
+            r.trades.assign(result.begin(), result.end());
+        }
     } catch (const std::invalid_argument& e) {
         r.exc = Exc::InvalidArgument;
         r.what = e.what();
@@ -213,21 +252,27 @@ class Model {
 public:
     // Applies a new order. Returns what a correct engine must return.
     // Rejections, in precedence order: price outside the shared domain
-    // (out_of_range), zero quantity or resting id (invalid_argument), and a
-    // GTC/GFD order whose own-side level total plus its quantity exceeds
-    // 2^64-1 (overflow_error). None of them touches the book or the sequence.
-    Outcome add(OrderId id, Side aggressor, bool isMarket, Price price, Quantity qty, TimeInForce tif) {
+    // (out_of_range); zero quantity, a resting id, or post-only with a tif
+    // that never rests (invalid_argument); and a GTC/GFD order whose own-side
+    // level total plus its quantity exceeds 2^64-1 (overflow_error). None of
+    // them touches the book, the sequence or the last report. Accepted
+    // outcomes that leave the book untouched without using a sequence: a FOK
+    // that cannot fill (Killed) and a post-only order that would cross
+    // (RejectedPostOnly).
+    Outcome add(OrderId id, Side aggressor, bool isMarket, Price price, Quantity qty, TimeInForce tif,
+                bool postOnly = false) {
         Outcome r;
         lastFokRejected_ = false;
+        lastPostRejected_ = false;
         if (!isMarket && (price < kDomainMin || price > kDomainMax)) {
             r.exc = Exc::OutOfRange;
             return r;
         }
-        if (qty == 0 || live_.count(id) != 0) {
+        const bool mayRest = !isMarket && (tif == TimeInForce::GoodTillCancel || tif == TimeInForce::GoodForDay);
+        if (qty == 0 || live_.count(id) != 0 || (postOnly && !mayRest)) {
             r.exc = Exc::InvalidArgument;
             return r;
         }
-        const bool mayRest = !isMarket && (tif == TimeInForce::GoodTillCancel || tif == TimeInForce::GoodForDay);
         if (mayRest) {
             U128 own = levelTotal(aggressor, price);
             own.add(qty);
@@ -236,49 +281,105 @@ public:
                 return r;
             }
         }
-        std::vector<ModelOrder>& opposite = aggressor == Side::Buy ? asks_ : bids_;
-        auto crosses = [&](Price p) { return isMarket || (aggressor == Side::Buy ? p <= price : p >= price); };
 
         if (!isMarket && tif == TimeInForce::FillOrKill) {
             U128 available;
-            for (const ModelOrder& mo : opposite) {
-                if (!crosses(mo.order.price)) break;
+            for (const ModelOrder& mo : opposite(aggressor)) {
+                if (!crosses(aggressor, isMarket, price, mo.order.price)) break;
                 available.add(mo.order.quantity);
             }
             if (!available.atLeast(qty)) {
                 lastFokRejected_ = true;
+                setReport(id, qty, ExecutionStatus::Killed, 0, 0);
                 return r; // accepted, but kills without touching the book or the sequence
             }
         }
+        if (postOnly && wouldCross(aggressor, price)) {
+            lastPostRejected_ = true;
+            setReport(id, qty, ExecutionStatus::RejectedPostOnly, 0, 0);
+            return r;
+        }
 
         const Sequence orderSequence = ++sequence_;
-        Quantity remaining = qty;
-        size_t consumed = 0;
-        while (remaining > 0 && consumed < opposite.size() && crosses(opposite[consumed].order.price)) {
-            ModelOrder& resting = opposite[consumed];
-            const Quantity traded = std::min(remaining, resting.order.quantity);
-            r.trades.push_back(Trade{resting.order.id, id, resting.order.price, traded, ++sequence_});
-            remaining -= traded;
-            resting.order.quantity -= traded;
-            resting.filled += traded;
-            if (resting.order.quantity == 0) {
-                live_.erase(resting.order.id);
-                ++consumed;
+        const Quantity remaining = matchIncoming(id, aggressor, isMarket, price, qty, r.trades);
+        const bool rests = mayRest && remaining > 0;
+        if (rests) {
+            insertResting(ModelOrder{Order{.id = id,
+                                           .side = aggressor,
+                                           .type = OrderType::Limit,
+                                           .tif = tif,
+                                           .postOnly = postOnly,
+                                           .price = price,
+                                           .quantity = remaining,
+                                           .sequence = orderSequence},
+                                     qty, qty - remaining, 0});
+        }
+        setReport(id, qty, deriveStatus(qty, qty - remaining, rests ? remaining : 0), qty - remaining,
+                  rests ? remaining : 0);
+        return r;
+    }
+
+    // modifyOrder: see order_book.h for the rules this re-implements.
+    Outcome modify(OrderId id, Price newPrice, Quantity newQty) {
+        Outcome r;
+        lastPostRejected_ = false;
+        if (newPrice < kDomainMin || newPrice > kDomainMax) {
+            r.exc = Exc::OutOfRange;
+            return r;
+        }
+        if (newQty == 0) {
+            r.exc = Exc::InvalidArgument;
+            return r;
+        }
+        auto it = live_.find(id);
+        if (it == live_.end()) {
+            r.engaged = false;
+            return r;
+        }
+        const Side side = it->second;
+        std::vector<ModelOrder>& own = side == Side::Buy ? bids_ : asks_;
+        auto pos = locate(own, id);
+        ModelOrder& mo = *pos;
+
+        if (newPrice == mo.order.price && newQty <= mo.order.quantity) {
+            mo.reduced += mo.order.quantity - newQty;
+            mo.order.quantity = newQty;
+            setReport(id, newQty, ExecutionStatus::Resting, 0, newQty);
+            return r;
+        }
+
+        U128 level = levelTotal(side, newPrice);
+        if (newPrice == mo.order.price) {
+            // Exclude the order itself: recompute without it.
+            level = U128{};
+            for (const ModelOrder& other : own) {
+                if (other.order.price == newPrice && other.order.id != id) level.add(other.order.quantity);
             }
         }
-        opposite.erase(opposite.begin(), opposite.begin() + static_cast<std::ptrdiff_t>(consumed));
-
-        if (mayRest && remaining > 0) {
-            std::vector<ModelOrder>& own = aggressor == Side::Buy ? bids_ : asks_;
-            // New order has the highest sequence: it goes after every order at
-            // an equal or better price.
-            auto pos = std::partition_point(own.begin(), own.end(), [&](const ModelOrder& mo) {
-                return aggressor == Side::Buy ? mo.order.price >= price : mo.order.price <= price;
-            });
-            own.insert(pos, ModelOrder{Order{id, aggressor, OrderType::Limit, tif, price, remaining, orderSequence}, qty,
-                                       qty - remaining, 0});
-            live_[id] = aggressor;
+        level.add(newQty);
+        if (!level.fits64()) {
+            r.exc = Exc::Overflow;
+            return r;
         }
+
+        if (mo.order.postOnly && wouldCross(side, newPrice)) {
+            lastPostRejected_ = true;
+            setReport(id, newQty, ExecutionStatus::RejectedPostOnly, 0, 0);
+            return r;
+        }
+
+        Order order = mo.order;
+        own.erase(pos);
+        order.price = newPrice;
+        order.sequence = ++sequence_;
+        const Quantity remaining = matchIncoming(id, side, false, newPrice, newQty, r.trades);
+        if (remaining > 0) {
+            order.quantity = remaining;
+            insertResting(ModelOrder{order, newQty, newQty - remaining, 0});
+        } else {
+            live_.erase(id);
+        }
+        setReport(id, newQty, deriveStatus(newQty, newQty - remaining, remaining), newQty - remaining, remaining);
         return r;
     }
 
@@ -333,6 +434,9 @@ public:
     const ModelOrder& at(size_t i) const { return i < bids_.size() ? bids_[i] : asks_[i - bids_.size()]; }
     size_t day() const { return day_; }
     bool lastFokRejected() const { return lastFokRejected_; }
+    bool lastPostRejected() const { return lastPostRejected_; }
+    const ExecutionReport& lastReport() const { return report_; }
+    Quantity lastReportBase() const { return reportBase_; }
 
     std::optional<Price> bestBid() const {
         if (bids_.empty()) return std::nullopt;
@@ -397,12 +501,76 @@ private:
         return std::find_if(v.begin(), v.end(), [&](const ModelOrder& mo) { return mo.order.id == id; });
     }
 
+    std::vector<ModelOrder>& opposite(Side aggressor) { return aggressor == Side::Buy ? asks_ : bids_; }
+
+    static bool crosses(Side aggressor, bool isMarket, Price limit, Price resting) {
+        return isMarket || (aggressor == Side::Buy ? resting <= limit : resting >= limit);
+    }
+
+    // Would a post-only order trade on arrival? (opposite best at or through it)
+    bool wouldCross(Side aggressor, Price price) const {
+        const std::vector<ModelOrder>& opp = aggressor == Side::Buy ? asks_ : bids_;
+        return !opp.empty() && crosses(aggressor, false, price, opp.front().order.price);
+    }
+
+    // Brute-force price-time matching of an incoming quantity against the
+    // opposite side. Returns the unfilled remainder.
+    Quantity matchIncoming(OrderId id, Side aggressor, bool isMarket, Price price, Quantity qty,
+                           std::vector<Trade>& trades) {
+        std::vector<ModelOrder>& opp = opposite(aggressor);
+        Quantity remaining = qty;
+        size_t consumed = 0;
+        while (remaining > 0 && consumed < opp.size() && crosses(aggressor, isMarket, price, opp[consumed].order.price)) {
+            ModelOrder& resting = opp[consumed];
+            const Quantity traded = std::min(remaining, resting.order.quantity);
+            trades.push_back(Trade{resting.order.id, id, resting.order.price, traded, ++sequence_});
+            remaining -= traded;
+            resting.order.quantity -= traded;
+            resting.filled += traded;
+            if (resting.order.quantity == 0) {
+                live_.erase(resting.order.id);
+                ++consumed;
+            }
+        }
+        opp.erase(opp.begin(), opp.begin() + static_cast<std::ptrdiff_t>(consumed));
+        return remaining;
+    }
+
+    // The order has the highest sequence so far: it goes after every order
+    // at an equal or better price.
+    void insertResting(const ModelOrder& mo) {
+        const Side side = mo.order.side;
+        const Price price = mo.order.price;
+        std::vector<ModelOrder>& own = side == Side::Buy ? bids_ : asks_;
+        auto pos = std::partition_point(own.begin(), own.end(), [&](const ModelOrder& o) {
+            return side == Side::Buy ? o.order.price >= price : o.order.price <= price;
+        });
+        own.insert(pos, mo);
+        live_[mo.order.id] = side;
+    }
+
+    // The status rules of item 7, written out independently of the engines.
+    static ExecutionStatus deriveStatus(Quantity qty, Quantity filled, Quantity rested) {
+        if (filled == qty) return ExecutionStatus::Filled;
+        if (rested == 0) return ExecutionStatus::Canceled;
+        return filled == 0 ? ExecutionStatus::Resting : ExecutionStatus::PartiallyFilled;
+    }
+
+    void setReport(OrderId id, Quantity base, ExecutionStatus status, Quantity filled, Quantity rested) {
+        FUZZ_REQUIRE(filled <= base && rested <= base - filled, "oracle: report does not balance");
+        report_ = ExecutionReport{id, status, filled, rested, base - filled - rested};
+        reportBase_ = base;
+    }
+
     std::vector<ModelOrder> bids_; // best (highest) price first, FIFO within a price
     std::vector<ModelOrder> asks_; // best (lowest) price first, FIFO within a price
     std::unordered_map<OrderId, Side> live_;
     Sequence sequence_ = 0;
     size_t day_ = 0;
     bool lastFokRejected_ = false;
+    bool lastPostRejected_ = false;
+    ExecutionReport report_{};
+    Quantity reportBase_ = 0;
 };
 
 // ---- workload profiles ---------------------------------------------------------
@@ -412,7 +580,7 @@ struct Profile {
     const char* about;
     Price    lo, hi;          // ladder [lo, hi) before the per-seed base offset
     Price    altHi;           // if non-zero, half of the seeds use [lo, altHi) instead
-    int      cancelPct, reducePct, dayPct, marketPct;
+    int      cancelPct, reducePct, modifyPct, dayPct, marketPct;
     Quantity qmax;
     int      edgePct;         // % of limit prices drawn from ladder edges / word boundaries
     bool     narrowBand;      // prices within +/-5 ticks of a random-walk mid
@@ -427,15 +595,15 @@ struct Profile {
 
 inline const std::vector<Profile>& profiles() {
     static const std::vector<Profile> all = {
-        // name        about                                                  lo     hi        altHi       canc red day mkt qmax                edge  narrow passive edgeB buy huge pool  seeds  ops  div
-        {"wide",       "uniform prices over a 20,000-tick ladder (v1 mix)",   0,     20000,    0,          3,   3,  1, 10, 50,                 0,    false, false,  false, 50, 0,   512,  250,  1500, 1},
-        {"narrow",     "+/-5 ticks around a random-walk mid: deep queues",    0,     20000,    0,          6,   6,  1, 10, 50,                 0,    true,  false,  false, 50, 0,   512,  150,  2000, 1},
-        {"edge",       "130 levels; 60% of prices on edges / word bounds",   -64,    66,       0,          6,   6,  1, 10, 50,                 60,   false, false,  true,  50, 0,   512,  200,  1500, 1},
-        {"tiny",       "2-level ladder [7,9)",                                7,     9,        0,          8,   8,  2, 10, 20,                 0,    false, false,  false, 50, 0,   512,  200,  1000, 1},
-        {"churn",      "256 levels, 20% cancels and 15% reduces",             0,     256,      0,          20,  15, 1, 10, 50,                 0,    false, false,  false, 50, 0,   256,  200,  1500, 1},
-        {"deep",       "passive book of thousands of orders; pool grows",     0,     4096,     0,          4,   4,  0, 2,  50,                 0,    false, true,   false, 50, 0,   64,   2,    8000, 50},
-        {"bigqty",     "10 levels, quantities up to 2^62, 1% near 2^63",      0,     10,       0,          5,   5,  1, 10, Quantity{1} << 62,  0,    false, false,  false, 50, 1,   512,  150,  1000, 1},
-        {"wideladder", "1e6 / 1e7-tick ladders, mostly one-sided (85% buys)", 0,     1000000,  10000000,   3,   3,  1, 10, 50,                 0,    false, false,  false, 85, 0,   512,  2,    600,  100},
+        // name        about                                                  lo     hi        altHi       canc red mod day mkt qmax                edge  narrow passive edgeB buy huge pool  seeds  ops  div
+        {"wide",       "uniform prices over a 20,000-tick ladder (v1 mix)",   0,     20000,    0,          3,   3,  10, 1, 10, 50,                 0,    false, false,  false, 50, 0,   512,  250,  1500, 1},
+        {"narrow",     "+/-5 ticks around a random-walk mid: deep queues",    0,     20000,    0,          6,   6,  10, 1, 10, 50,                 0,    true,  false,  false, 50, 0,   512,  150,  2000, 1},
+        {"edge",       "130 levels; 60% of prices on edges / word bounds",   -64,    66,       0,          6,   6,  10, 1, 10, 50,                 60,   false, false,  true,  50, 0,   512,  200,  1500, 1},
+        {"tiny",       "2-level ladder [7,9)",                                7,     9,        0,          8,   8,  10, 2, 10, 20,                 0,    false, false,  false, 50, 0,   512,  200,  1000, 1},
+        {"churn",      "256 levels, 20% cancels, 15% reduces, 10% modifies",  0,     256,      0,          20,  15, 10, 1, 10, 50,                 0,    false, false,  false, 50, 0,   256,  200,  1500, 1},
+        {"deep",       "passive book of thousands of orders; pool grows",     0,     4096,     0,          4,   4,  6,  0, 2,  50,                 0,    false, true,   false, 50, 0,   64,   2,    8000, 50},
+        {"bigqty",     "10 levels, quantities up to 2^62, 1% near 2^63",      0,     10,       0,          5,   5,  10, 1, 10, Quantity{1} << 62,  0,    false, false,  false, 50, 1,   512,  150,  1000, 1},
+        {"wideladder", "1e6 / 1e7-tick ladders, mostly one-sided (85% buys)", 0,     1000000,  10000000,   3,   3,  8,  1, 10, 50,                 0,    false, false,  false, 85, 0,   512,  2,    600,  100},
     };
     return all;
 }
@@ -449,15 +617,16 @@ inline const Profile* findProfile(const std::string& name) {
 
 // ---- operations and the generator ------------------------------------------------
 
-enum class OpKind { Limit, Market, Cancel, Reduce, AdvanceDay };
+enum class OpKind { Limit, Market, Cancel, Reduce, Modify, AdvanceDay };
 
 struct Op {
     OpKind      kind = OpKind::AdvanceDay;
     Side        side = Side::Buy;
     OrderId     id = 0;
-    Price       price = 0;
-    Quantity    qty = 0;
+    Price       price = 0;      // Limit: limit price; Modify: new price
+    Quantity    qty = 0;        // Reduce/Modify: new quantity
     TimeInForce tif = TimeInForce::GoodTillCancel;
+    bool        postOnly = false;
 };
 
 inline std::string describe(const Op& op) {
@@ -465,13 +634,14 @@ inline std::string describe(const Op& op) {
     switch (op.kind) {
         case OpKind::Limit:
             s << "Limit" << sideName(op.side) << " id=" << op.id << " px=" << op.price << " qty=" << op.qty
-              << " tif=" << tifName(op.tif);
+              << " tif=" << tifName(op.tif) << (op.postOnly ? " post" : "");
             break;
         case OpKind::Market:
             s << "Market" << sideName(op.side) << " id=" << op.id << " qty=" << op.qty;
             break;
         case OpKind::Cancel:     s << "Cancel id=" << op.id; break;
         case OpKind::Reduce:     s << "Reduce id=" << op.id << " newQty=" << op.qty; break;
+        case OpKind::Modify:     s << "Modify id=" << op.id << " newPx=" << op.price << " newQty=" << op.qty; break;
         case OpKind::AdvanceDay: s << "AdvanceDay"; break;
     }
     return s.str();
@@ -531,6 +701,8 @@ public:
             return op;
         }
         r -= p_.cancelPct + p_.reducePct;
+        if (r < p_.modifyPct) return modifyOp(m);
+        r -= p_.modifyPct;
         if (r < p_.dayPct) return Op{};
         r -= p_.dayPct;
 
@@ -554,6 +726,10 @@ public:
                               : TimeInForce::GoodForDay;
             if (p_.passive && t < 80 && rng_.pct() < 70) op.tif = TimeInForce::GoodTillCancel;
             op.price = price(op.side);
+            // 15% of resting limit orders are post-only; a few post-only
+            // FAK/FOK orders (about 1% of limits) must be rejected.
+            const bool rests = op.tif == TimeInForce::GoodTillCancel || op.tif == TimeInForce::GoodForDay;
+            op.postOnly = rests ? rng_.pct() < 15 : rng_.pct() < 3;
         }
 
         // adversarial modifiers
@@ -580,6 +756,33 @@ public:
 
 private:
     Quantity quantity() { return 1 + rng_.below(p_.qmax); }
+
+    // modifyOrder: a third keep the price (any quantity), a third are pure
+    // decreases (same price, quantity <= current), a third move to a new
+    // price. Targets come from pickTarget (mostly live orders).
+    Op modifyOp(const Model& m) {
+        Op op;
+        op.kind = OpKind::Modify;
+        op.id = pickTarget(m);
+        const ModelOrder* mo = m.find(op.id);
+        const uint64_t mode = rng_.below(3);
+        if (mo != nullptr && mode < 2) {
+            op.price = mo->order.price;
+            const Quantity q = mo->order.quantity;
+            if (mode == 0) {
+                // Down to 1 or up to twice the current quantity (or a huge one).
+                op.qty = q > kMaxQty / 2 ? 1 + rng_.below(kMaxQty - 1) : 1 + rng_.below(2 * q);
+            } else {
+                op.qty = q == kMaxQty ? 1 + rng_.below(kMaxQty - 1) : 1 + rng_.below(q);
+            }
+        } else {
+            op.price = price(mo != nullptr ? mo->order.side : Side::Buy);
+            op.qty = quantity();
+        }
+        if (p_.hugeQtyPct > 0 && rng_.pct() < p_.hugeQtyPct * 5) op.qty = kMaxQty / 2 - 500 + rng_.below(1001);
+        if (rng_.pct() < 1) op.qty = 0; // always rejected (invalid_argument), even for unknown ids
+        return op;
+    }
 
     Price price(Side side) {
         const Price n = hi_ - lo_;
@@ -649,6 +852,7 @@ struct RunConfig {
 
 struct Stats {
     long long seeds = 0, ops = 0, trades = 0, rejects = 0, fokKills = 0, overflowRejects = 0, domainRejects = 0;
+    long long postOnlyOrders = 0, postOnlyRejects = 0, modifies = 0, modifyMisses = 0, modifyTrades = 0;
     size_t maxResting = 0, maxQueue = 0;
 };
 
@@ -676,7 +880,7 @@ inline void compareLevels(const std::vector<BookLevel>& got, const std::vector<M
     }
 }
 
-template <typename Engine>
+template <OrderEngine Engine>
 void compareL3(const Engine& book, const Model& model, const char* engine) {
     for (Side side : {Side::Buy, Side::Sell}) {
         std::vector<Order> got;
@@ -694,7 +898,7 @@ void compareL3(const Engine& book, const Model& model, const char* engine) {
     }
 }
 
-template <typename Engine>
+template <OrderEngine Engine>
 void checkEngineInvariants(const Engine& book, bool full, const char* engine) {
     try {
         book.checkInvariants(full);
@@ -703,9 +907,29 @@ void checkEngineInvariants(const Engine& book, bool full, const char* engine) {
     }
 }
 
+inline void compareOutcome(const Outcome& e, const Outcome& got, const char* engine) {
+    FUZZ_REQUIRE(got.exc == e.exc, engine << " threw " << excName(got.exc)
+                                          << (got.what.empty() ? "" : " (" + got.what + ")") << ", oracle expects "
+                                          << excName(e.exc));
+    FUZZ_REQUIRE(got.engaged == e.engaged, engine << " returned " << (got.engaged ? "a result" : "nullopt")
+                                                  << ", oracle expects " << (e.engaged ? "a result" : "nullopt"));
+    compareTrades(e.trades, got.trades, engine);
+}
+
 inline void compareState(const OrderBook& ref, const FastOrderBook& fast, const Model& model, Rng& rng,
                          Generator& gen, bool fullScan, Stats& st) {
     model.selfCheck();
+
+    // The last execution report: equal everywhere (also after calls that
+    // threw or did not submit anything), and balanced.
+    const ExecutionReport& report = model.lastReport();
+    FUZZ_REQUIRE(ref.lastExecution() == report && fast.lastExecution() == report,
+                 "lastExecution OrderBook=" << describeReport(ref.lastExecution()) << " FastOrderBook="
+                                            << describeReport(fast.lastExecution()) << " oracle="
+                                            << describeReport(report));
+    FUZZ_REQUIRE(report.status == ExecutionStatus::None
+                     || report.filled + report.rested + report.canceled == model.lastReportBase(),
+                 "oracle: report " << describeReport(report) << " does not add up to " << model.lastReportBase());
 
     FUZZ_REQUIRE(ref.orderCount() == model.count() && fast.orderCount() == model.count(),
                  "orderCount OrderBook=" << ref.orderCount() << " FastOrderBook=" << fast.orderCount()
@@ -802,27 +1026,45 @@ inline void runSeed(uint64_t seed, const Profile& p, const RunConfig& cfg, Stats
             case OpKind::Limit:
             case OpKind::Market: {
                 const bool market = op.kind == OpKind::Market;
+                // Plain GTC orders go through the tif overload, everything
+                // else through OrderOptions, so both overloads are covered.
+                const bool viaOptions = op.postOnly || op.tif != TimeInForce::GoodTillCancel;
+                const OrderOptions options{.tif = op.tif, .postOnly = op.postOnly};
                 Outcome r = capture([&] {
-                    return market ? ref.addMarketOrder(op.id, op.side, op.qty)
-                                  : ref.addLimitOrder(op.id, op.side, op.price, op.qty, op.tif);
+                    return market       ? ref.addMarketOrder(op.id, op.side, op.qty)
+                           : viaOptions ? ref.addLimitOrder(op.id, op.side, op.price, op.qty, options)
+                                        : ref.addLimitOrder(op.id, op.side, op.price, op.qty);
                 });
                 Outcome f = capture([&] {
-                    return market ? fast.addMarketOrder(op.id, op.side, op.qty)
-                                  : fast.addLimitOrder(op.id, op.side, op.price, op.qty, op.tif);
+                    return market       ? fast.addMarketOrder(op.id, op.side, op.qty)
+                           : viaOptions ? fast.addLimitOrder(op.id, op.side, op.price, op.qty, options)
+                                        : fast.addLimitOrder(op.id, op.side, op.price, op.qty);
                 });
-                Outcome e = model.add(op.id, op.side, market, op.price, op.qty, op.tif);
-                FUZZ_REQUIRE(r.exc == e.exc, "OrderBook threw " << excName(r.exc)
-                                                                << (r.what.empty() ? "" : " (" + r.what + ")")
-                                                                << ", oracle expects " << excName(e.exc));
-                FUZZ_REQUIRE(f.exc == e.exc, "FastOrderBook threw " << excName(f.exc)
-                                                                    << (f.what.empty() ? "" : " (" + f.what + ")")
-                                                                    << ", oracle expects " << excName(e.exc));
-                compareTrades(e.trades, r.trades, "OrderBook");
-                compareTrades(e.trades, f.trades, "FastOrderBook");
+                Outcome e = model.add(op.id, op.side, market, op.price, op.qty, op.tif, !market && op.postOnly);
+                compareOutcome(e, r, "OrderBook");
+                compareOutcome(e, f, "FastOrderBook");
                 if (e.exc != Exc::None) ++st.rejects;
                 if (e.exc == Exc::Overflow) ++st.overflowRejects;
                 if (e.exc == Exc::OutOfRange) ++st.domainRejects;
                 if (model.lastFokRejected()) ++st.fokKills;
+                if (!market && op.postOnly) ++st.postOnlyOrders;
+                if (model.lastPostRejected()) ++st.postOnlyRejects;
+                st.trades += static_cast<long long>(e.trades.size());
+                break;
+            }
+            case OpKind::Modify: {
+                Outcome r = capture([&] { return ref.modifyOrder(op.id, op.price, op.qty); });
+                Outcome f = capture([&] { return fast.modifyOrder(op.id, op.price, op.qty); });
+                Outcome e = model.modify(op.id, op.price, op.qty);
+                compareOutcome(e, r, "OrderBook");
+                compareOutcome(e, f, "FastOrderBook");
+                ++st.modifies;
+                if (e.exc != Exc::None) ++st.rejects;
+                if (e.exc == Exc::Overflow) ++st.overflowRejects;
+                if (e.exc == Exc::OutOfRange) ++st.domainRejects;
+                if (e.exc == Exc::None && !e.engaged) ++st.modifyMisses;
+                if (model.lastPostRejected()) ++st.postOnlyRejects;
+                if (!e.trades.empty()) ++st.modifyTrades;
                 st.trades += static_cast<long long>(e.trades.size());
                 break;
             }

@@ -126,6 +126,24 @@ inline const char* tifName(TimeInForce tif) {
     return "?";
 }
 
+// "gtc", or "gtc+post" for a post-only order (the orders view's TIF column).
+inline std::string orderTifLabel(const Order& o) {
+    return std::string(tifName(o.tif)) + (o.postOnly ? "+post" : "");
+}
+
+inline const char* executionStatusName(ExecutionStatus status) {
+    switch (status) {
+        case ExecutionStatus::None:             return "none";
+        case ExecutionStatus::Resting:          return "resting";
+        case ExecutionStatus::PartiallyFilled:  return "partially filled";
+        case ExecutionStatus::Filled:           return "filled";
+        case ExecutionStatus::Canceled:         return "canceled";
+        case ExecutionStatus::Killed:           return "killed";
+        case ExecutionStatus::RejectedPostOnly: return "rejected (post-only)";
+    }
+    return "?";
+}
+
 // Right-aligns s in a column of the given width; never truncates, so a
 // value wider than the column just widens that row.
 inline std::string padLeft(std::string_view s, size_t width) {

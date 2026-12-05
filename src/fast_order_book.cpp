@@ -381,14 +381,24 @@ ORDERBOOK_NOINLINE void FastOrderBook::growForSubmission(bool mayRest, bool isGo
     }
 }
 
+// Would a post-only order on `side` at level levelIdx trade on arrival?
+bool FastOrderBook::wouldCross(Side side, size_t levelIdx) const noexcept {
+    if (side == Side::Buy) return bestAskIdx_ != kNoIndex && bestAskIdx_ <= levelIdx;
+    return bestBidIdx_ != kNoIndex && bestBidIdx_ >= levelIdx;
+}
+
 std::span<const Trade> FastOrderBook::addLimitOrder(OrderId id, Side side, Price price, Quantity quantity,
-                                                      TimeInForce tif) {
+                                                      OrderOptions options) {
+    const TimeInForce tif = options.tif;
     if (price < minPrice_ || price >= maxPrice_) {
         throw std::out_of_range("FastOrderBook::addLimitOrder: price outside configured ladder range");
     }
     validateNewOrder(id, quantity, "FastOrderBook::addLimitOrder");
 
     const bool mayRest = tif == TimeInForce::GoodTillCancel || tif == TimeInForce::GoodForDay;
+    if (options.postOnly && !mayRest) [[unlikely]] {
+        throw std::invalid_argument("FastOrderBook::addLimitOrder: post-only orders must be gtc or gfd");
+    }
     const size_t levelIdx = index(price);
     if (mayRest) {
         // Only the SAME side counts: before matching, levels_[levelIdx] may
@@ -405,14 +415,29 @@ std::span<const Trade> FastOrderBook::addLimitOrder(OrderId id, Side side, Price
     tradeScratch_.clear();
 
     if (tif == TimeInForce::FillOrKill && !canFullyFill(side, price, quantity)) {
+        lastExecution_ = ExecutionReport{id, ExecutionStatus::Killed, 0, 0, quantity};
         ORDERBOOK_VERIFY_INVARIANTS();
         return tradeScratch_; // rejected outright -- book untouched, no partial fill
     }
+    if (options.postOnly && wouldCross(side, levelIdx)) [[unlikely]] {
+        lastExecution_ = ExecutionReport{id, ExecutionStatus::RejectedPostOnly, 0, 0, quantity};
+        ORDERBOOK_VERIFY_INVARIANTS();
+        return tradeScratch_; // would take liquidity -- book untouched, no sequence used
+    }
 
-    Order order{id, side, OrderType::Limit, tif, price, quantity, ++nextSequence_};
+    Order order{.id = id,
+                .side = side,
+                .type = OrderType::Limit,
+                .tif = tif,
+                .postOnly = options.postOnly,
+                .price = price,
+                .quantity = quantity,
+                .sequence = ++nextSequence_};
     if (side == Side::Buy) matchBuy(order); else matchSell(order);
 
+    Quantity rested = 0;
     if (mayRest && order.quantity > 0) {
+        rested = order.quantity;
         const int32_t slot = allocNode(order);
         pushBack(levelIdx, slot, side == Side::Buy);
         idToSlot_[id] = slot;
@@ -423,6 +448,9 @@ std::span<const Trade> FastOrderBook::addLimitOrder(OrderId id, Side side, Price
     }
 
     publishTouch();
+    // Computed after matching from the original and remaining quantity:
+    // nothing is recorded inside the match loops.
+    lastExecution_ = makeExecutionReport(id, quantity, quantity - order.quantity, rested);
     ORDERBOOK_VERIFY_INVARIANTS();
     return tradeScratch_;
 }
@@ -433,13 +461,104 @@ std::span<const Trade> FastOrderBook::addMarketOrder(OrderId id, Side side, Quan
     reserveForSubmission(false, false);
     tradeScratch_.clear();
 
-    Order order{id, side, OrderType::Market, TimeInForce::FillAndKill, 0, quantity, ++nextSequence_};
+    Order order{.id = id,
+                .side = side,
+                .type = OrderType::Market,
+                .tif = TimeInForce::FillAndKill,
+                .postOnly = false,
+                .price = 0,
+                .quantity = quantity,
+                .sequence = ++nextSequence_};
     if (side == Side::Buy) matchBuy(order); else matchSell(order);
     // unfilled remainder is simply dropped -- market orders never rest
 
     publishTouch();
+    lastExecution_ = makeExecutionReport(id, quantity, quantity - order.quantity, 0);
     ORDERBOOK_VERIFY_INVARIANTS();
     return tradeScratch_;
+}
+
+std::optional<std::span<const Trade>> FastOrderBook::modifyOrder(OrderId id, Price newPrice, Quantity newQuantity) {
+    if (newPrice < minPrice_ || newPrice >= maxPrice_) {
+        throw std::out_of_range("FastOrderBook::modifyOrder: price outside configured ladder range");
+    }
+    if (newQuantity == 0) {
+        throw std::invalid_argument("FastOrderBook::modifyOrder: new quantity must be greater than zero (use cancelOrder)");
+    }
+    const int32_t slot = id < idToSlot_.size() ? idToSlot_[id] : -1;
+    if (slot < 0) {
+        ORDERBOOK_VERIFY_INVARIANTS();
+        return std::nullopt;
+    }
+
+    Node& node = pool_[static_cast<size_t>(slot)];
+    const Side side = node.order.side;
+    const bool isBid = side == Side::Buy;
+    const size_t oldIdx = static_cast<size_t>(node.levelIndex);
+    const size_t newIdx = index(newPrice);
+
+    // (5) Same price, not larger: in place, keeping sequence and queue position.
+    if (newIdx == oldIdx && newQuantity <= node.order.quantity) {
+        levels_[oldIdx].totalQty -= node.order.quantity - newQuantity;
+        node.order.quantity = newQuantity;
+        tradeScratch_.clear();
+        lastExecution_ = makeExecutionReport(id, newQuantity, 0, newQuantity);
+        ORDERBOOK_VERIFY_INVARIANTS();
+        return std::span<const Trade>(tradeScratch_);
+    }
+
+    // (4) The order loses priority: the overflow rule at the level it would
+    //     join (same side only), not counting the order itself.
+    Quantity own = testBit(isBid ? bidOccupied_ : askOccupied_, newIdx) ? levels_[newIdx].totalQty : 0;
+    if (newIdx == oldIdx) own -= node.order.quantity;
+    if (own > std::numeric_limits<Quantity>::max() - newQuantity) {
+        throw std::overflow_error("FastOrderBook::modifyOrder: resting quantity at this price would overflow");
+    }
+
+    // (6) Post-only: a modify that would cross changes nothing.
+    if (node.order.postOnly && wouldCross(side, newIdx)) {
+        tradeScratch_.clear();
+        lastExecution_ = ExecutionReport{id, ExecutionStatus::RejectedPostOnly, 0, 0, newQuantity};
+        ORDERBOOK_VERIFY_INVARIANTS();
+        return std::span<const Trade>(tradeScratch_);
+    }
+
+    // The order keeps its pool slot, so only the trade scratch and the
+    // GoodForDay registry may need to grow. After this nothing can throw.
+    const bool isGoodForDay = node.order.tif == TimeInForce::GoodForDay;
+    reserveForSubmission(false, isGoodForDay);
+    tradeScratch_.clear();
+
+    // Take it out of its level (the slot and the id mapping stay; nothing
+    // reads them while matching), then match it as a new incoming order.
+    levels_[oldIdx].totalQty -= node.order.quantity;
+    unlinkNode(slot, isBid);
+
+    Order order = node.order;
+    order.price = newPrice;
+    order.quantity = newQuantity;
+    order.sequence = ++nextSequence_;
+    if (isBid) matchBuy(order); else matchSell(order);
+
+    // pool_ cannot have reallocated (nothing allocated), so `node` is still valid.
+    if (order.quantity > 0) {
+        node.order = order;
+        pushBack(newIdx, slot, isBid);
+        if (isGoodForDay) {
+            // The old entry goes stale (its sequence no longer matches), so
+            // the order is still pruned exactly once.
+            goodForDayOrders_.push_back(GoodForDayEntry{id, order.sequence});
+        }
+    } else {
+        idToSlot_[id] = -1;
+        freeNode(slot);
+        activeOrders_ -= 1;
+    }
+
+    publishTouch();
+    lastExecution_ = makeExecutionReport(id, newQuantity, newQuantity - order.quantity, order.quantity);
+    ORDERBOOK_VERIFY_INVARIANTS();
+    return std::span<const Trade>(tradeScratch_);
 }
 
 bool FastOrderBook::cancelOrder(OrderId id) noexcept {
@@ -512,19 +631,19 @@ size_t FastOrderBook::advanceToNextDay() noexcept {
     return pruned; // cancelOrder already called publishTouch() for each successful prune
 }
 
-std::optional<Price> FastOrderBook::bestBid() const {
+std::optional<Price> FastOrderBook::bestBid() const noexcept {
     auto idx = bestBidIndex();
     if (!idx) return std::nullopt;
     return minPrice_ + static_cast<Price>(*idx);
 }
 
-std::optional<Price> FastOrderBook::bestAsk() const {
+std::optional<Price> FastOrderBook::bestAsk() const noexcept {
     auto idx = bestAskIndex();
     if (!idx) return std::nullopt;
     return minPrice_ + static_cast<Price>(*idx);
 }
 
-std::optional<Price> FastOrderBook::spread() const {
+std::optional<Price> FastOrderBook::spread() const noexcept {
     auto b = bestBid();
     auto a = bestAsk();
     if (!b || !a) return std::nullopt;
@@ -659,6 +778,9 @@ void FastOrderBook::checkInvariants(bool fullLevelScan) const {
             if (node.order.price != price) invariantFailure("F3: order price " + std::to_string(node.order.price) + " != level price" + at());
             if (node.order.quantity == 0) invariantFailure("F3: resting order with zero quantity" + at());
             if (node.order.type != OrderType::Limit) invariantFailure("F3: resting order is not a limit order" + at());
+            if (node.order.tif != TimeInForce::GoodTillCancel && node.order.tif != TimeInForce::GoodForDay) {
+                invariantFailure("F3: resting order has a tif that never rests" + at());
+            }
             if (count != 0 && node.order.sequence <= lastSequence) {
                 invariantFailure("F3: sequence " + std::to_string(node.order.sequence) + " not above previous "
                                  + std::to_string(lastSequence) + at());

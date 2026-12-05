@@ -9,6 +9,8 @@
 //   * checkInvariants(true) passes and orderCount() matches the orders that
 //     forEachOrder visits;
 //   * FastOrderBook's publishedTouch() matches bestBid/bestAsk;
+//   * lastExecution() is unchanged (both engines: it is only set once a call
+//     can no longer fail);
 //   * FastOrderBook only (strong guarantee): the per-order view, orderCount,
 //     the published touch and the sequence of the next trade are exactly what
 //     they were before the call;
@@ -16,10 +18,16 @@
 // OrderBook only promises the basic guarantee (consistent, trades of the
 // failed call lost), so it gets the consistency checks only.
 //
-// It also checks that cancel/reduce/advanceToNextDay never allocate, that the
+// The scenarios cover addLimitOrder (post-only included), addMarketOrder and
+// modifyOrder (in place, losing priority, crossing, fully filled, post-only
+// rejected, GoodForDay registry growth).
+//
+// It also checks that cancel/reduce/advanceToNextDay and an in-place
+// modifyOrder never allocate, that the
 // FastOrderBook constructor rejects bad ladders before allocating anything,
 // and that bidLevels/askLevels allocate exactly what they return.
 
+#include "orderbook/engine.h"
 #include "orderbook/fast_order_book.h"
 #include "orderbook/order_book.h"
 
@@ -135,7 +143,7 @@ constexpr bool kHookAllocates = false;
 #endif
 
 // Either engine's trade range (std::vector or std::span) as a vector.
-template <typename Range>
+template <TradeRange Range>
 std::vector<Trade> toVec(const Range& trades) {
     return {trades.begin(), trades.end()};
 }
@@ -143,7 +151,7 @@ std::vector<Trade> toVec(const Range& trades) {
 constexpr OrderId kProbeId = 190;
 constexpr size_t kMaxOrderId = 200;
 
-template <typename Engine> Engine makeEngine();
+template <OrderEngine Engine> Engine makeEngine();
 template <> OrderBook makeEngine<OrderBook>() { return OrderBook("A"); }
 // A tiny pool reservation, so resting orders make the pool grow.
 template <> FastOrderBook makeEngine<FastOrderBook>() { return FastOrderBook("A", 0, 1000, 4, kMaxOrderId); }
@@ -156,13 +164,15 @@ struct Snapshot {
     size_t count = 0;
     std::optional<Price> bid, ask;
     FastOrderBook::Touch touch{FastOrderBook::kNoPrice, FastOrderBook::kNoPrice};
+    ExecutionReport report{};
 };
 
 bool sameOrders(const std::vector<Order>& a, const std::vector<Order>& b) {
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); ++i) {
         if (a[i].id != b[i].id || a[i].side != b[i].side || a[i].type != b[i].type || a[i].tif != b[i].tif
-            || a[i].price != b[i].price || a[i].quantity != b[i].quantity || a[i].sequence != b[i].sequence) {
+            || a[i].postOnly != b[i].postOnly || a[i].price != b[i].price || a[i].quantity != b[i].quantity
+            || a[i].sequence != b[i].sequence) {
             return false;
         }
     }
@@ -180,7 +190,7 @@ bool sameTrades(const std::vector<Trade>& a, const std::vector<Trade>& b) {
     return true;
 }
 
-template <typename Engine>
+template <OrderEngine Engine>
 Snapshot snapshot(const Engine& b) {
     Snapshot s;
     b.forEachOrder(Side::Buy, [&](const Order& o) { s.orders.push_back(o); });
@@ -189,10 +199,11 @@ Snapshot snapshot(const Engine& b) {
     s.bid = b.bestBid();
     s.ask = b.bestAsk();
     if constexpr (std::is_same_v<Engine, FastOrderBook>) s.touch = b.publishedTouch();
+    s.report = b.lastExecution();
     return s;
 }
 
-template <typename Engine>
+template <OrderEngine Engine>
 bool invariantsHold(const Engine& b) {
     try {
         b.checkInvariants(true);
@@ -204,7 +215,7 @@ bool invariantsHold(const Engine& b) {
 }
 
 // One trade that reveals the next sequence number.
-template <typename Engine>
+template <OrderEngine Engine>
 std::vector<Trade> probeTrade(Engine& b) {
     if (b.bestBid()) return toVec(b.addMarketOrder(kProbeId, Side::Sell, 1));
     if (b.bestAsk()) return toVec(b.addMarketOrder(kProbeId, Side::Buy, 1));
@@ -213,7 +224,7 @@ std::vector<Trade> probeTrade(Engine& b) {
 }
 
 // Consistency after a call that threw (or returned): see the file comment.
-template <typename Engine>
+template <OrderEngine Engine>
 void checkConsistent(Engine& b) {
     CHECK(invariantsHold(b));
     size_t visited = 0;
@@ -227,7 +238,7 @@ void checkConsistent(Engine& b) {
     }
 }
 
-template <typename Engine>
+template <OrderEngine Engine>
 void cancelEverything(Engine& b) {
     std::vector<OrderId> ids;
     b.forEachOrder(Side::Buy, [&](const Order& o) { ids.push_back(o.id); });
@@ -244,7 +255,7 @@ struct Totals {
 
 // Runs `call` on a freshly `setup` book once per allocation it makes, failing
 // that allocation; see the file comment for what is checked.
-template <typename Engine, typename Setup, typename Call>
+template <OrderEngine Engine, typename Setup, typename Call>
 void scenario(const char* name, Setup setup, Call call) {
     context = name;
     ++totals.scenarios;
@@ -266,6 +277,7 @@ void scenario(const char* name, Setup setup, Call call) {
         checkConsistent(book);
         if (threw) {
             ++totals.injections;
+            CHECK(book.lastExecution() == before.report);
             if constexpr (kStrong<Engine>) {
                 const Snapshot after = snapshot(book);
                 CHECK(sameOrders(before.orders, after.orders));
@@ -287,7 +299,7 @@ void scenario(const char* name, Setup setup, Call call) {
     CHECK(false); // never converged
 }
 
-template <typename Engine>
+template <OrderEngine Engine>
 void runScenarios() {
     using TIF = TimeInForce;
     scenario<Engine>(
@@ -361,10 +373,65 @@ void runScenarios() {
             (void)b.addLimitOrder(6, Side::Sell, 300, 1);
         },
         [](Engine& b) { CHECK(b.advanceToNextDay() == 5); });
+
+    // ---- post-only (item 9) ----
+    scenario<Engine>(
+        "post-only rest",
+        [](Engine& b) { (void)b.addLimitOrder(1, Side::Sell, 200, 5); },
+        [](Engine& b) {
+            (void)b.addLimitOrder(2, Side::Buy, 199, 5, OrderOptions{.tif = TIF::GoodForDay, .postOnly = true});
+        });
+    scenario<Engine>(
+        "post-only reject",
+        [](Engine& b) { (void)b.addLimitOrder(1, Side::Sell, 200, 5); },
+        [](Engine& b) { (void)b.addLimitOrder(2, Side::Buy, 200, 5, OrderOptions{.postOnly = true}); });
+
+    // ---- modifyOrder (item 8) ----
+    scenario<Engine>(
+        "modify in place (same price, smaller)",
+        [](Engine& b) {
+            (void)b.addLimitOrder(1, Side::Buy, 100, 10);
+            (void)b.addLimitOrder(2, Side::Buy, 100, 10);
+        },
+        [](Engine& b) { CHECK(b.modifyOrder(1, 100, 4)); });
+    scenario<Engine>(
+        "modify to a new level",
+        [](Engine& b) {
+            (void)b.addLimitOrder(1, Side::Buy, 100, 10);
+            (void)b.addLimitOrder(2, Side::Sell, 200, 10);
+        },
+        [](Engine& b) { CHECK(b.modifyOrder(1, 150, 12)); });
+    scenario<Engine>(
+        "modify that sweeps 40 orders, then rests",
+        [](Engine& b) {
+            for (OrderId id = 1; id <= 40; ++id) (void)b.addLimitOrder(id, Side::Sell, 100 + static_cast<Price>(id), 1);
+            (void)b.addLimitOrder(41, Side::Buy, 50, 10);
+        },
+        [](Engine& b) { CHECK(b.modifyOrder(41, 999, 100)); });
+    scenario<Engine>(
+        "modify that fills completely",
+        [](Engine& b) {
+            for (OrderId id = 1; id <= 10; ++id) (void)b.addLimitOrder(id, Side::Buy, 100 + static_cast<Price>(id), 2);
+            (void)b.addLimitOrder(20, Side::Sell, 500, 3, TIF::GoodForDay);
+        },
+        [](Engine& b) { CHECK(b.modifyOrder(20, 105, 7)); });
+    scenario<Engine>(
+        "GFD modify (registry growth)",
+        [](Engine& b) {
+            for (OrderId id = 1; id <= 16; ++id) (void)b.addLimitOrder(id, Side::Buy, 100 + static_cast<Price>(id), 1, TIF::GoodForDay);
+        },
+        [](Engine& b) { CHECK(b.modifyOrder(3, 50, 1)); });
+    scenario<Engine>(
+        "post-only modify reject",
+        [](Engine& b) {
+            (void)b.addLimitOrder(1, Side::Sell, 200, 5);
+            (void)b.addLimitOrder(2, Side::Buy, 150, 5, OrderOptions{.postOnly = true});
+        },
+        [](Engine& b) { CHECK(b.modifyOrder(2, 200, 5)); });
 }
 
 // After warm-up, removing orders never allocates.
-template <typename Engine>
+template <OrderEngine Engine>
 void test_removals_do_not_allocate() {
     if constexpr (!kHookAllocates) { // the invariant hook allocates inside every call
         auto b = makeEngine<Engine>();
@@ -383,6 +450,14 @@ void test_removals_do_not_allocate() {
         CHECK(b.advanceToNextDay() == 9);
         CHECK(b.advanceToNextDay() == 0);
         CHECK(alloc::count == 0);
+
+        // An in-place modify (same price, smaller or equal quantity) and a
+        // modify of an order that is not resting do not allocate either.
+        alloc::reset();
+        CHECK(b.modifyOrder(5, 105, 4));
+        CHECK(b.modifyOrder(5, 105, 4));
+        CHECK(!b.modifyOrder(1, 101, 4));
+        if (kExactCounts) CHECK(alloc::count == 0);
     }
 }
 

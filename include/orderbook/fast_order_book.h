@@ -49,11 +49,14 @@
 // once (e.g. std::unique_ptr) if it has to be handed around.
 //
 // Exception guarantees: cancelOrder, reduceOrder and advanceToNextDay never
-// throw (and never allocate). addLimitOrder/addMarketOrder give the strong
-// guarantee: if they throw -- a validation error, or std::bad_alloc /
-// std::length_error while growing the order pool or a scratch buffer -- the
-// book is exactly as it was, including the next sequence number. All growth
-// happens before the call changes anything.
+// throw (and never allocate). addLimitOrder/addMarketOrder/modifyOrder give
+// the strong guarantee: if they throw -- a validation error, or
+// std::bad_alloc / std::length_error while growing the order pool or a
+// scratch buffer -- the book is exactly as it was, including the next
+// sequence number and lastExecution(). All growth happens before the call
+// changes anything.
+//
+// Both engines satisfy the OrderEngine concept (engine.h).
 
 #include "orderbook/order_book.h"
 
@@ -122,34 +125,51 @@ public:
     // FillOrKill's feasibility check reads levels_[i].totalQty directly
     // (cached per level), so it's O(1) per level.
     [[nodiscard]] std::span<const Trade> addLimitOrder(OrderId id, Side side, Price price, Quantity quantity,
-                                                         TimeInForce tif = TimeInForce::GoodTillCancel);
+                                                         TimeInForce tif = TimeInForce::GoodTillCancel) {
+        return addLimitOrder(id, side, price, quantity, OrderOptions{tif, false});
+    }
+    // Post-only through OrderOptions; same rules as OrderBook (a post-only
+    // FillAndKill/FillOrKill is std::invalid_argument, checked before
+    // std::overflow_error; a crossing post-only order is RejectedPostOnly).
+    [[nodiscard]] std::span<const Trade> addLimitOrder(OrderId id, Side side, Price price, Quantity quantity,
+                                                         OrderOptions options);
     [[nodiscard]] std::span<const Trade> addMarketOrder(OrderId id, Side side, Quantity quantity);
+
+    // Cancel-replace; same contract as OrderBook::modifyOrder, except that
+    // newPrice must lie in [minPrice, maxPrice) (std::out_of_range) and an id
+    // >= maxOrderId() is simply not resting (std::nullopt). The order keeps
+    // its pool slot, so a modify never grows the pool. The span is valid
+    // until the next call, like addLimitOrder's.
+    [[nodiscard]] std::optional<std::span<const Trade>> modifyOrder(OrderId id, Price newPrice, Quantity newQuantity);
 
     [[nodiscard]] bool cancelOrder(OrderId id) noexcept;
     [[nodiscard]] bool reduceOrder(OrderId id, Quantity newQuantity) noexcept;
+
+    // Same contract as OrderBook::lastExecution.
+    const ExecutionReport& lastExecution() const noexcept { return lastExecution_; }
 
     // Cancels every still-resting GoodForDay order and advances the day
     // counter. No clock lives inside this class -- the owning thread calls
     // this whenever it decides a day has ended. Returns how many orders
     // were pruned.
     size_t advanceToNextDay() noexcept;
-    size_t currentDay() const { return currentDay_; }
+    size_t currentDay() const noexcept { return currentDay_; }
 
     // Pure O(1) reads of the exact best index.
-    std::optional<Price> bestBid() const;
-    std::optional<Price> bestAsk() const;
+    std::optional<Price> bestBid() const noexcept;
+    std::optional<Price> bestAsk() const noexcept;
     // ask - bid; cannot overflow, both prices lie in the shared price domain.
-    std::optional<Price> spread() const;
+    std::optional<Price> spread() const noexcept;
 
     // At most min(depth, occupied levels) entries; allocates exactly that
     // many (nothing for depth == 0) and stops after the last occupied level.
     std::vector<BookLevel> bidLevels(size_t depth) const;
     std::vector<BookLevel> askLevels(size_t depth) const;
 
-    size_t orderCount() const { return activeOrders_; }
-    const std::string& symbol() const { return symbol_; }
-    Price minPrice() const { return minPrice_; }
-    Price maxPrice() const { return maxPrice_; }
+    size_t orderCount() const noexcept { return activeOrders_; }
+    const std::string& symbol() const noexcept { return symbol_; }
+    Price minPrice() const noexcept { return minPrice_; }
+    Price maxPrice() const noexcept { return maxPrice_; }
 
     // ---- published touch: callable from any thread (see class comment) ------
     // kNoPrice means "no resting orders on that side" -- check against it
@@ -238,6 +258,7 @@ private:
         int32_t next = -1;
         int32_t levelIndex = -1;
     };
+    static_assert(sizeof(Node) == 64, "a pool node must stay one 64-byte cache line");
 
     // The published touch, a seqlock: seq is odd while the writer is
     // updating bid/ask and even otherwise, so a reader that sees the same
@@ -307,6 +328,8 @@ private:
 
     std::vector<Trade> tradeScratch_; // reused across calls, see addLimitOrder doc
 
+    ExecutionReport lastExecution_{};
+
     size_t index(Price p) const { return static_cast<size_t>(p - minPrice_); }
 
     static void setBit(std::vector<uint64_t>& bits, size_t idx);
@@ -356,6 +379,7 @@ private:
     void publishTouch() noexcept;
 
     bool canFullyFill(Side side, Price price, Quantity quantity) const;
+    bool wouldCross(Side side, size_t levelIdx) const noexcept;
     void validateNewOrder(OrderId id, Quantity quantity, const char* where) const;
 };
 
