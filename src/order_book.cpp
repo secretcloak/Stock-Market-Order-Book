@@ -121,11 +121,16 @@ void OrderBook::restOrder(const Order& order) {
     //     anything in the book changes.
     std::list<Order> node;
     node.push_back(order);
+    restNode(node);
+}
+
+void OrderBook::restNode(std::list<Order>& node) {
     const auto it = node.begin(); // stays valid (and points into the level) after the splice below
+    const Order& order = *it;
 
     // (b) The id entry. If this throws, nothing has changed.
     auto [locIt, inserted] = orderLocations_.try_emplace(order.id, OrderLocation{order.side, order.price, it});
-    (void)inserted; // validateNewOrder guaranteed the id was not resting
+    (void)inserted; // the caller guaranteed the id was not resting
 
     // (c) The level. If creating it throws, undo (b) so no entry points at an
     //     order that is not in the book.
@@ -139,17 +144,37 @@ void OrderBook::restOrder(const Order& order) {
     }
 
     // (d) splice never throws or allocates.
+    const Quantity quantity = order.quantity;
     level->orders.splice(level->orders.end(), node);
-    level->total += order.quantity;
+    level->total += quantity;
 }
 
-std::vector<Trade> OrderBook::addLimitOrder(OrderId id, Side side, Price price, Quantity quantity, TimeInForce tif) {
+bool OrderBook::wouldCross(Side side, Price price) const noexcept {
+    if (side == Side::Buy) return !asks_.empty() && asks_.begin()->first <= price;
+    return !bids_.empty() && bids_.begin()->first >= price;
+}
+
+void OrderBook::reserveGoodForDay() {
+    // Grow geometrically before anything changes, so registering the order
+    // after it rests cannot throw and leave a GFD order in the book that
+    // advanceToNextDay() would never prune.
+    if (goodForDayOrders_.size() == goodForDayOrders_.capacity()) {
+        goodForDayOrders_.reserve(std::max<size_t>(16, 2 * goodForDayOrders_.capacity()));
+    }
+}
+
+std::vector<Trade> OrderBook::addLimitOrder(OrderId id, Side side, Price price, Quantity quantity,
+                                            OrderOptions options) {
+    const TimeInForce tif = options.tif;
     if (price < kMinValidPrice || price > kMaxValidPrice) {
         throw std::out_of_range("OrderBook::addLimitOrder: price outside supported domain");
     }
     validateNewOrder(id, quantity);
 
     const bool mayRest = tif == TimeInForce::GoodTillCancel || tif == TimeInForce::GoodForDay;
+    if (options.postOnly && !mayRest) {
+        throw std::invalid_argument("OrderBook::addLimitOrder: post-only orders must be gtc or gfd");
+    }
     // Matching only ever consumes the opposite side, so the own-side total at
     // this price is the same before and after matching: checking up front,
     // with the full quantity, is exact for the level the remainder would join.
@@ -158,35 +183,133 @@ std::vector<Trade> OrderBook::addLimitOrder(OrderId id, Side side, Price price, 
     }
 
     if (tif == TimeInForce::FillOrKill && !canFullyFill(side, price, quantity)) {
+        lastExecution_ = ExecutionReport{id, ExecutionStatus::Killed, 0, 0, quantity};
         ORDERBOOK_VERIFY_INVARIANTS();
         return {}; // rejected outright -- book is untouched, no partial fill
     }
-
-    // Grow the GoodForDay registry geometrically before anything changes, so
-    // registering the order after it rests cannot throw and leave a GFD order
-    // in the book that advanceToNextDay() would never prune.
-    if (tif == TimeInForce::GoodForDay && goodForDayOrders_.size() == goodForDayOrders_.capacity()) {
-        goodForDayOrders_.reserve(std::max<size_t>(16, 2 * goodForDayOrders_.capacity()));
+    if (options.postOnly && wouldCross(side, price)) {
+        lastExecution_ = ExecutionReport{id, ExecutionStatus::RejectedPostOnly, 0, 0, quantity};
+        ORDERBOOK_VERIFY_INVARIANTS();
+        return {}; // would take liquidity -- book untouched, no sequence used
     }
 
-    Order order{id, side, OrderType::Limit, tif, price, quantity, ++nextSequence_};
+    if (tif == TimeInForce::GoodForDay) reserveGoodForDay();
+
+    Order order{.id = id,
+                .side = side,
+                .type = OrderType::Limit,
+                .tif = tif,
+                .postOnly = options.postOnly,
+                .price = price,
+                .quantity = quantity,
+                .sequence = ++nextSequence_};
     auto trades = match(order);
 
-    if (mayRest && order.quantity > 0) {
+    const bool rests = mayRest && order.quantity > 0;
+    if (rests) {
         restOrder(order);
         if (tif == TimeInForce::GoodForDay) {
             goodForDayOrders_.push_back(GoodForDayEntry{id, order.sequence}); // capacity reserved above
         }
     }
 
+    lastExecution_ = makeExecutionReport(id, quantity, quantity - order.quantity, rests ? order.quantity : 0);
     ORDERBOOK_VERIFY_INVARIANTS();
     return trades;
 }
 
 std::vector<Trade> OrderBook::addMarketOrder(OrderId id, Side side, Quantity quantity) {
     validateNewOrder(id, quantity);
-    Order order{id, side, OrderType::Market, TimeInForce::FillAndKill, 0, quantity, ++nextSequence_};
+    Order order{.id = id,
+                .side = side,
+                .type = OrderType::Market,
+                .tif = TimeInForce::FillAndKill,
+                .postOnly = false,
+                .price = 0,
+                .quantity = quantity,
+                .sequence = ++nextSequence_};
     auto trades = match(order); // unmatched remainder is dropped, never rests
+    lastExecution_ = makeExecutionReport(id, quantity, quantity - order.quantity, 0);
+    ORDERBOOK_VERIFY_INVARIANTS();
+    return trades;
+}
+
+std::optional<std::vector<Trade>> OrderBook::modifyOrder(OrderId id, Price newPrice, Quantity newQuantity) {
+    if (newPrice < kMinValidPrice || newPrice > kMaxValidPrice) {
+        throw std::out_of_range("OrderBook::modifyOrder: price outside supported domain");
+    }
+    if (newQuantity == 0) {
+        throw std::invalid_argument("OrderBook::modifyOrder: new quantity must be greater than zero (use cancelOrder)");
+    }
+    auto locIt = orderLocations_.find(id);
+    if (locIt == orderLocations_.end()) {
+        ORDERBOOK_VERIFY_INVARIANTS();
+        return std::nullopt;
+    }
+    const OrderLocation loc = locIt->second;
+    Order& current = *loc.it;
+    auto currentLevel = [&]() -> Level* {
+        // Looked up only where needed; both maps hold the order's level.
+        return loc.side == Side::Buy ? &bids_.find(loc.price)->second : &asks_.find(loc.price)->second;
+    };
+
+    // (5) Same price, not larger: in place, keeping sequence and queue position.
+    if (newPrice == current.price && newQuantity <= current.quantity) {
+        currentLevel()->total -= current.quantity - newQuantity;
+        current.quantity = newQuantity;
+        lastExecution_ = makeExecutionReport(id, newQuantity, 0, newQuantity);
+        ORDERBOOK_VERIFY_INVARIANTS();
+        return std::vector<Trade>{};
+    }
+
+    // (4) The order loses priority: the overflow rule at the level it would
+    //     join, not counting the order itself.
+    Quantity own = ownSideLevelTotal(loc.side, newPrice);
+    if (newPrice == current.price) own -= current.quantity;
+    if (own > std::numeric_limits<Quantity>::max() - newQuantity) {
+        throw std::overflow_error("OrderBook::modifyOrder: resting quantity at this price would overflow");
+    }
+
+    // (6) Post-only: a modify that would cross changes nothing.
+    if (current.postOnly && wouldCross(loc.side, newPrice)) {
+        lastExecution_ = ExecutionReport{id, ExecutionStatus::RejectedPostOnly, 0, 0, newQuantity};
+        ORDERBOOK_VERIFY_INVARIANTS();
+        return std::vector<Trade>{};
+    }
+
+    if (current.tif == TimeInForce::GoodForDay) reserveGoodForDay();
+
+    // Take the order out of the book, keeping its list node for re-resting.
+    // From here on a std::bad_alloc gives the basic guarantee: the book stays
+    // consistent but the order may be gone.
+    std::list<Order> node;
+    Level* level = currentLevel();
+    level->total -= current.quantity;
+    node.splice(node.begin(), level->orders, loc.it); // never throws or allocates
+    if (level->orders.empty()) {
+        if (loc.side == Side::Buy) bids_.erase(loc.price); else asks_.erase(loc.price);
+    }
+    orderLocations_.erase(locIt);
+
+    Order& order = node.front();
+    order.price = newPrice;
+    order.quantity = newQuantity;
+    order.sequence = ++nextSequence_;
+    auto trades = match(order);
+
+    const Quantity remaining = order.quantity;
+    if (remaining > 0) {
+        const Sequence sequence = order.sequence;
+        const TimeInForce tif = order.tif;
+        restNode(node);
+        if (tif == TimeInForce::GoodForDay) {
+            // The old entry goes stale (its sequence no longer matches), so
+            // the order is still pruned exactly once.
+            goodForDayOrders_.push_back(GoodForDayEntry{id, sequence}); // capacity reserved above
+        }
+    }
+
+    lastExecution_ = makeExecutionReport(id, newQuantity, newQuantity - remaining, remaining);
     ORDERBOOK_VERIFY_INVARIANTS();
     return trades;
 }
@@ -251,7 +374,7 @@ size_t OrderBook::advanceToNextDay() noexcept {
         if (locIt == orderLocations_.end() || locIt->second.it->sequence != entry.sequence) {
             continue;
         }
-        cancelOrder(entry.id);
+        (void)cancelOrder(entry.id);
         ++pruned;
     }
     goodForDayOrders_.clear();
@@ -260,17 +383,17 @@ size_t OrderBook::advanceToNextDay() noexcept {
     return pruned;
 }
 
-std::optional<Price> OrderBook::bestBid() const {
+std::optional<Price> OrderBook::bestBid() const noexcept {
     if (bids_.empty()) return std::nullopt;
     return bids_.begin()->first;
 }
 
-std::optional<Price> OrderBook::bestAsk() const {
+std::optional<Price> OrderBook::bestAsk() const noexcept {
     if (asks_.empty()) return std::nullopt;
     return asks_.begin()->first;
 }
 
-std::optional<Price> OrderBook::spread() const {
+std::optional<Price> OrderBook::spread() const noexcept {
     auto bid = bestBid();
     auto ask = bestAsk();
     if (!bid || !ask) return std::nullopt;
@@ -376,6 +499,9 @@ void OrderBook::checkInvariants(bool /*fullLevelScan*/) const {
                 if (o.price != price) invariantFailure("R2: order price " + std::to_string(o.price) + " != level key" + at());
                 if (o.quantity == 0) invariantFailure("R2: resting order with zero quantity" + at());
                 if (o.type != OrderType::Limit) invariantFailure("R2: resting order is not a limit order" + at());
+                if (o.tif != TimeInForce::GoodTillCancel && o.tif != TimeInForce::GoodForDay) {
+                    invariantFailure("R2: resting order has a tif that never rests" + at());
+                }
                 if (!first && o.sequence <= lastSequence) {
                     invariantFailure("R3: sequence " + std::to_string(o.sequence) + " not above previous "
                                      + std::to_string(lastSequence) + at());

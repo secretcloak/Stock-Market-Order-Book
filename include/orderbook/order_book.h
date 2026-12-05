@@ -51,14 +51,68 @@ inline constexpr Price kMaxValidPrice = (Price{1} << 62) - 1;
 inline constexpr Price kMinValidPrice = -kMaxValidPrice;
 
 struct Order {
-    OrderId      id;
-    Side         side;
-    OrderType    type;
-    TimeInForce  tif;     // meaningful for Limit orders; Market orders behave as FillAndKill regardless
-    Price        price;     // unused for Market orders
-    Quantity     quantity;  // remaining (unfilled) quantity
-    Sequence     sequence;  // arrival order, used for FIFO priority within a price level
+    OrderId      id = 0;
+    Side         side = Side::Buy;
+    OrderType    type = OrderType::Limit;
+    TimeInForce  tif = TimeInForce::GoodTillCancel; // meaningful for Limit orders; Market orders behave as FillAndKill regardless
+    bool         postOnly = false; // maker-only: never trades on arrival (see OrderOptions). Sits in padding.
+    Price        price = 0;     // unused for Market orders
+    Quantity     quantity = 0;  // remaining (unfilled) quantity
+    Sequence     sequence = 0;  // arrival order, used for FIFO priority within a price level
 };
+// postOnly lives in the padding after tif, so the flag costs no space (and
+// FastOrderBook's pool node stays one 64-byte cache line).
+static_assert(sizeof(Order) == 48, "Order must stay 48 bytes");
+
+// Per-submission options for addLimitOrder. The plain addLimitOrder(..., tif)
+// overload is the same as OrderOptions{.tif = tif}.
+struct OrderOptions {
+    TimeInForce tif = TimeInForce::GoodTillCancel;
+    // Post-only (maker-only): if the order would trade on arrival -- a buy at
+    // or above the best ask, a sell at or below the best bid -- it is not
+    // entered at all (ExecutionStatus::RejectedPostOnly); otherwise it rests
+    // like any GoodTillCancel/GoodForDay order and keeps the flag, which
+    // modifyOrder also enforces. Only valid with GoodTillCancel or
+    // GoodForDay (std::invalid_argument otherwise). Reject-only: the price is
+    // never adjusted ("slide") to avoid the cross.
+    bool postOnly = false;
+};
+
+// What became of the last accepted submission (addLimitOrder, addMarketOrder
+// or modifyOrder); see lastExecution().
+enum class ExecutionStatus : uint8_t {
+    None,             // nothing has been submitted yet
+    Resting,          // nothing traded; the whole quantity rests
+    PartiallyFilled,  // some traded, the remainder rests
+    Filled,           // the whole quantity traded
+    Canceled,         // nothing rests and the order was not killed: the untraded
+                      // remainder of a FillAndKill or market order (possibly all of it)
+    Killed,           // FillOrKill that could not fill completely: nothing traded,
+                      // the book is untouched and no sequence number was used
+    RejectedPostOnly, // post-only order (or post-only modify) that would have
+                      // crossed: the book is untouched and no sequence number was used
+};
+
+// filled + rested + canceled == the submitted quantity (for modifyOrder: the
+// new quantity) in every report.
+struct ExecutionReport {
+    OrderId         id = 0;
+    ExecutionStatus status = ExecutionStatus::None;
+    Quantity        filled = 0;    // traded by this call
+    Quantity        rested = 0;    // left resting in the book by this call
+    Quantity        canceled = 0;  // neither traded nor resting
+    friend bool operator==(const ExecutionReport&, const ExecutionReport&) = default;
+};
+
+// The report for a call that traded `filled` of `quantity` and left `rested`
+// in the book (status None/Killed/RejectedPostOnly are set by the caller).
+constexpr ExecutionReport makeExecutionReport(OrderId id, Quantity quantity, Quantity filled, Quantity rested) noexcept {
+    const ExecutionStatus status = filled == quantity ? ExecutionStatus::Filled
+                                   : rested == 0      ? ExecutionStatus::Canceled
+                                   : filled == 0      ? ExecutionStatus::Resting
+                                                      : ExecutionStatus::PartiallyFilled;
+    return ExecutionReport{id, status, filled, rested, quantity - filled - rested};
+}
 
 struct Trade {
     OrderId  restingOrderId;   // order that was already sitting in the book
@@ -82,12 +136,16 @@ struct BookLevel {
 // a new sentinel node for the moved-from object.
 //
 // Exception guarantees: cancelOrder, reduceOrder and advanceToNextDay never
-// throw. addLimitOrder/addMarketOrder validate everything before touching the
-// book, so every documented exception leaves the book untouched; if memory
-// runs out during the call (std::bad_alloc) they give the basic guarantee: the
-// book stays consistent (checkInvariants() passes) but the trades of the
-// throwing call may have happened and are lost. FastOrderBook gives the strong
-// guarantee instead -- see fast_order_book.h.
+// throw. addLimitOrder/addMarketOrder/modifyOrder validate everything before
+// touching the book, so every documented exception leaves the book untouched;
+// if memory runs out during the call (std::bad_alloc) they give the basic
+// guarantee: the book stays consistent (checkInvariants() passes) but the
+// trades of the throwing call may have happened and are lost (for
+// modifyOrder, the modified order may be gone). FastOrderBook gives the
+// strong guarantee instead -- see fast_order_book.h. A call that throws
+// leaves lastExecution() unchanged.
+//
+// Both engines satisfy the OrderEngine concept (engine.h).
 class OrderBook {
 public:
     explicit OrderBook(std::string symbol);
@@ -118,42 +176,89 @@ public:
     //                           opposite side); FillAndKill, FillOrKill and
     //                           market orders never rest and are never
     //                           rejected by this rule.
-    std::vector<Trade> addLimitOrder(OrderId id, Side side, Price price, Quantity quantity,
-                                      TimeInForce tif = TimeInForce::GoodTillCancel);
+    // Every accepted call (including a killed FillOrKill) sets
+    // lastExecution().
+    [[nodiscard]] std::vector<Trade> addLimitOrder(OrderId id, Side side, Price price, Quantity quantity,
+                                                   TimeInForce tif = TimeInForce::GoodTillCancel) {
+        return addLimitOrder(id, side, price, quantity, OrderOptions{tif, false});
+    }
+
+    // The same, with options (post-only). Additional error, checked with the
+    // other std::invalid_argument errors (before std::overflow_error):
+    // options.postOnly with a FillAndKill or FillOrKill tif. A post-only order
+    // that would cross returns no trades and leaves the book untouched, with
+    // lastExecution().status == ExecutionStatus::RejectedPostOnly.
+    [[nodiscard]] std::vector<Trade> addLimitOrder(OrderId id, Side side, Price price, Quantity quantity,
+                                                   OrderOptions options);
 
     // Adds a market order. It matches immediately at whatever prices are
     // available; any unfilled remainder is discarded rather than resting.
     // Same id/quantity validation (std::invalid_argument) as addLimitOrder.
-    std::vector<Trade> addMarketOrder(OrderId id, Side side, Quantity quantity);
+    [[nodiscard]] std::vector<Trade> addMarketOrder(OrderId id, Side side, Quantity quantity);
+
+    // Cancel-replace of a resting order: newPrice and newQuantity replace its
+    // price and its open (remaining) quantity -- newQuantity is the new leaves
+    // quantity, not a FIX-style total OrderQty that counts earlier fills. Side,
+    // tif and the post-only flag are kept.
+    //
+    // Errors, checked in this order; each leaves the book untouched:
+    //   std::out_of_range       newPrice outside [kMinValidPrice, kMaxValidPrice]
+    //   std::invalid_argument   newQuantity is 0 (use cancelOrder)
+    //   (no error)              no order with this id is resting: returns
+    //                           std::nullopt and changes nothing
+    //   std::overflow_error     the order loses priority (below) and the
+    //                           same-side total at newPrice -- not counting
+    //                           the order itself -- plus newQuantity would
+    //                           exceed 2^64-1
+    //
+    // Priority:
+    //   * newPrice == price and newQuantity <= quantity: updated in place; it
+    //     keeps its sequence and its place in the queue (newQuantity ==
+    //     quantity is an accepted no-op). Returns no trades.
+    //   * otherwise it loses priority: it is taken out of the book, gets a new
+    //     sequence number and is matched like a new incoming order with the
+    //     same id (trades carry incomingOrderId == id); any remainder rests at
+    //     the back of its level, and a fully filled order frees its id. A
+    //     post-only order whose newPrice would cross is not modified at all:
+    //     the call returns an engaged optional with no trades and
+    //     lastExecution().status == ExecutionStatus::RejectedPostOnly.
+    // Every engaged result sets lastExecution() (base quantity newQuantity).
+    [[nodiscard]] std::optional<std::vector<Trade>> modifyOrder(OrderId id, Price newPrice, Quantity newQuantity);
 
     // Cancels a resting order. Returns false if the id is unknown.
-    bool cancelOrder(OrderId id) noexcept;
+    [[nodiscard]] bool cancelOrder(OrderId id) noexcept;
 
     // Shrinks a resting order's quantity in place, preserving its time
     // priority. Returns false if the id is unknown or newQuantity doesn't
     // strictly decrease it (newQuantity == 0 also returns false: use
     // cancelOrder to remove an order entirely).
-    bool reduceOrder(OrderId id, Quantity newQuantity) noexcept;
+    [[nodiscard]] bool reduceOrder(OrderId id, Quantity newQuantity) noexcept;
+
+    // What the last successful addLimitOrder / addMarketOrder / modifyOrder
+    // did (status None before the first). Not changed by a call that throws,
+    // by a modifyOrder that returns nullopt, or by cancel, reduce,
+    // advanceToNextDay and queries.
+    const ExecutionReport& lastExecution() const noexcept { return lastExecution_; }
 
     // Cancels every still-resting GoodForDay order and advances the day
     // counter. Call this whenever the owning thread decides "today" has
     // ended -- there's no clock in here, so nothing happens unless this is
     // called. Returns how many orders were pruned.
     size_t advanceToNextDay() noexcept;
-    size_t currentDay() const { return currentDay_; }
+    size_t currentDay() const noexcept { return currentDay_; }
 
-    std::optional<Price> bestBid() const;
-    std::optional<Price> bestAsk() const;
+    std::optional<Price> bestBid() const noexcept;
+    std::optional<Price> bestAsk() const noexcept;
     // ask - bid. Cannot overflow: both prices lie in the shared price domain.
-    std::optional<Price> spread() const;
+    std::optional<Price> spread() const noexcept;
 
     // Aggregated depth, best price first, at most `depth` levels per side.
     // O(levels returned): each level caches its total quantity.
     std::vector<BookLevel> bidLevels(size_t depth) const;
     std::vector<BookLevel> askLevels(size_t depth) const;
 
-    size_t orderCount() const { return orderLocations_.size(); }
-    const std::string& symbol() const { return symbol_; }
+    size_t orderCount() const noexcept { return orderLocations_.size(); }
+    const std::string& symbol() const noexcept { return symbol_; }
 
     // ---- read-only per-order (L3) view ------------------------------------
 
@@ -217,6 +322,7 @@ private:
     std::string symbol_;
     Sequence    nextSequence_ = 0;
     size_t      currentDay_ = 0;
+    ExecutionReport lastExecution_{};
 
     // GoodForDay orders entered since the last day-end. May contain stale
     // entries for orders that were already filled/canceled before day-end.
@@ -237,8 +343,17 @@ private:
 
     // Puts the unfilled remainder of an incoming order into the book. Ordered
     // so that a std::bad_alloc never leaves an empty level in a map or an
-    // orderLocations_ entry without its order.
+    // orderLocations_ entry without its order. restNode moves the single
+    // element of `node` (the order) into the book without allocating a new
+    // list node; restOrder allocates one first.
     void restOrder(const Order& order);
+    void restNode(std::list<Order>& node);
+
+    // Would a post-only order on `side` at `price` trade on arrival?
+    bool wouldCross(Side side, Price price) const noexcept;
+
+    // Grows the GoodForDay registry before a call that may register an order.
+    void reserveGoodForDay();
 
     std::vector<Trade> match(Order& incoming);
 

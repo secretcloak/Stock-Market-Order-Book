@@ -1,0 +1,247 @@
+Commands:
+  buy <price> <qty> [tif] [post]   limit buy,  e.g. buy 100.50 25 fok
+  sell <price> <qty> [tif] [post]  limit sell, e.g. sell 101.00 10 fak
+     tif is gtc (default, rests until filled/canceled), fak/ioc
+     (fill what's available now, drop the rest), fok (fill the
+     whole order right now or reject it entirely -- never partial),
+     or gfd (rests like gtc, but pruned by 'advanceday').
+     post makes it post-only (gtc/gfd only): if it would trade
+     right away it is rejected instead, e.g. buy 100.50 25 post
+  market buy <qty>      market buy,  e.g. market buy 15
+  market sell <qty>     market sell, e.g. market sell 15
+  modify <id> <price> <qty>  replace a resting order's price and
+                        remaining qty: a lower qty at the same price
+                        keeps its place in the queue; anything else
+                        moves it to the back and may trade
+  cancel <id>           cancel a resting order by id
+  reduce <id> <qty>     shrink a resting order to <qty> (keeps its
+                        place in the queue)
+  advanceday            end the trading day -- cancels every
+                        still-resting gfd order
+  book [depth]          redraw the book (default depth 8)
+  orders [n]            list resting orders one by one in matching
+                        order (default: up to 20 per side)
+  trades [n]            show the last n trades (default 10)
+  last                  execution report of the last order or modify
+  help                  show this message
+  quit / exit           leave
+Prices are dollars with at most two decimals; ids, quantities and
+counts are whole numbers. A malformed command (or one with extra
+words) only prints its usage. Each order gets the next free id, shown
+as #id; an order refused with 'rejected: ...' uses no id.
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+----------------------------------
+(book is empty)
+
+> (no orders yet)
+
+> order #1  buy 10 @ 100.00  [gtc]
+  no match -- resting in the book
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+----------------------------------
+        10       100.00
+
+> order #2  buy 20 @ 100.00  [gtc]
+  no match -- resting in the book
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+----------------------------------
+        30       100.00
+
+> order #3  buy 5 @ 99.50  [gfd]
+  no match -- resting in the book
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+----------------------------------
+        30       100.00
+         5        99.50
+
+> order #4  sell 15 @ 101.00  [gtc]
+  no match -- resting in the book
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+                 101.00         15
+--- spread 1.00 ---
+        30       100.00
+         5        99.50
+
+> 
+ASKS (best first)
+        ID        PRICE        QTY TIF        SEQ
+         4       101.00         15 gtc          4
+BIDS (best first)
+        ID        PRICE        QTY TIF        SEQ
+         1       100.00         10 gtc          1
+         2       100.00         20 gtc          2
+         3        99.50          5 gfd          3
+
+> order #1  modify to 4 @ 100.00
+  resting, kept its place in the queue
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+                 101.00         15
+--- spread 1.00 ---
+        24       100.00
+         5        99.50
+
+> 
+ASKS (best first)
+        ID        PRICE        QTY TIF        SEQ
+         4       101.00         15 gtc          4
+BIDS (best first)
+        ID        PRICE        QTY TIF        SEQ
+         1       100.00          4 gtc          1
+         2       100.00         20 gtc          2
+         3        99.50          5 gfd          3
+
+> last: order #1  resting  filled 0, resting 4, canceled 0
+
+> order #1  modify to 4 @ 100.00
+  resting, kept its place in the queue
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+                 101.00         15
+--- spread 1.00 ---
+        24       100.00
+         5        99.50
+
+> order #1  modify to 30 @ 100.00
+  no match -- resting at the back of the queue
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+                 101.00         15
+--- spread 1.00 ---
+        50       100.00
+         5        99.50
+
+> 
+ASKS (best first)
+        ID        PRICE        QTY TIF        SEQ
+         4       101.00         15 gtc          4
+BIDS (best first)
+        ID        PRICE        QTY TIF        SEQ
+         2       100.00         20 gtc          2
+         1       100.00         30 gtc          5
+         3        99.50          5 gfd          3
+
+> order #3  modify to 5 @ 100.25
+  no match -- resting at the back of the queue
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+                 101.00         15
+--- spread 0.75 ---
+         5       100.25
+        50       100.00
+
+> 
+ASKS (best first)
+        ID        PRICE        QTY TIF        SEQ
+         4       101.00         15 gtc          4
+BIDS (best first)
+        ID        PRICE        QTY TIF        SEQ
+         3       100.25          5 gfd          6
+         2       100.00         20 gtc          2
+         1       100.00         30 gtc          5
+
+> order #4  modify to 60 @ 100.00
+  trade  #3 x #4   qty=5   price=100.25
+  trade  #2 x #4   qty=20   price=100.00
+  trade  #1 x #4   qty=30   price=100.00
+  55 filled, 5 resting in the book
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+                 100.00          5
+----------------------------------
+
+>   trade  #3 x #4   qty=5   price=100.25
+  trade  #2 x #4   qty=20   price=100.00
+  trade  #1 x #4   qty=30   price=100.00
+
+> last: order #4  partially filled  filled 55, resting 5, canceled 0
+
+> 
+ASKS (best first)
+        ID        PRICE        QTY TIF        SEQ
+         4       100.00          5 gtc          7
+BIDS (best first)
+  (none)
+
+> order #5  buy 5 @ 98.00  [gfd]
+  no match -- resting in the book
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+                 100.00          5
+--- spread 2.00 ---
+         5        98.00
+
+> order #5  modify to 6 @ 98.50
+  no match -- resting at the back of the queue
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+                 100.00          5
+--- spread 1.50 ---
+         6        98.50
+
+> order #5  modify to 7 @ 97.00
+  no match -- resting at the back of the queue
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+                 100.00          5
+--- spread 3.00 ---
+         7        97.00
+
+> 
+ASKS (best first)
+        ID        PRICE        QTY TIF        SEQ
+         4       100.00          5 gtc          7
+BIDS (best first)
+        ID        PRICE        QTY TIF        SEQ
+         5        97.00          7 gfd         13
+
+> no resting order #2 (already filled, canceled, or never existed)
+
+> last: order #5  resting  filled 0, resting 7, canceled 0
+
+> no resting order #42 (already filled, canceled, or never existed)
+
+> usage: modify <id> <price> <qty>,  e.g. modify 3 100.25 40
+
+> usage: modify <id> <price> <qty>,  e.g. modify 3 100.25 40
+
+> usage: modify <id> <price> <qty>,  e.g. modify 3 100.25 40
+
+> usage: modify <id> <price> <qty>,  e.g. modify 3 100.25 40
+
+> usage: modify <id> <price> <qty>,  e.g. modify 3 100.25 40
+
+> day 0 ended, day 1 begins -- 1 gfd order(s) pruned
+
+===== DEMO =====
+   BID QTY        PRICE    ASK QTY
+                 100.00          5
+----------------------------------
+
+> 
+ASKS (best first)
+        ID        PRICE        QTY TIF        SEQ
+         4       100.00          5 gtc          7
+BIDS (best first)
+  (none)
+
+> 
+goodbye

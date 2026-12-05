@@ -209,9 +209,11 @@ int main(int argc, char** argv) {
             }
         }
         std::printf("%-10s seeds=%lld ops/seed=%d ops=%lld trades=%lld rejects=%lld (overflow=%lld domain=%lld) "
-                    "fokKills=%lld maxResting=%zu maxQueue=%zu failedSeeds=%d (%.1fs)\n",
+                    "fokKills=%lld postRejected=%lld/%lld modifies=%lld (missed=%lld traded=%lld) maxResting=%zu "
+                    "maxQueue=%zu failedSeeds=%d (%.1fs)\n",
                     p.name, st.seeds + profileFailures, cfg.ops, st.ops, st.trades, st.rejects, st.overflowRejects,
-                    st.domainRejects, st.fokKills, st.maxResting, st.maxQueue, profileFailures,
+                    st.domainRejects, st.fokKills, st.postOnlyRejects, st.postOnlyOrders, st.modifies,
+                    st.modifyMisses, st.modifyTrades, st.maxResting, st.maxQueue, profileFailures,
                     elapsed() - profileStart);
         std::fflush(stdout);
         failedSeeds += profileFailures;

@@ -39,9 +39,14 @@
 //   for i in 1 2 3 4 5 6 7; do
 //     ./benchmark_A mix 5 1 nolat,fastonly; ./benchmark_B mix 5 1 nolat,fastonly
 //   done
+// On a noisy machine, pin each run to one core at high priority (Linux:
+// taskset -c 2 nice -n -5 ./benchmark_A ...; Windows cmd:
+// start /b /wait /high /affinity 4 benchmark_A.exe ...): unpinned medians
+// can swing by 2x between rounds.
 // A/B mode prints the engine's checksum; it must be identical across A and B
 // unless the change is meant to alter matching results.
 
+#include "orderbook/engine.h"
 #include "orderbook/fast_order_book.h"
 #include "orderbook/order_book.h"
 
@@ -387,7 +392,7 @@ struct Sum {
     bool operator==(const Sum&) const = default;
 };
 
-template <class R>
+template <TradeRange R>
 inline void fold(Sum& s, const R& ts) {
     if (ts.empty()) {
         s.noTrade++;
@@ -400,7 +405,7 @@ inline void fold(Sum& s, const R& ts) {
     }
 }
 
-template <class B>
+template <OrderEngine B>
 inline void apply(B& b, const Op& op, Sum& s) {
     switch (op.kind) {
         case K::Add:    fold(s, b.addLimitOrder(op.id, op.side, op.price, op.qty, op.tif)); break;

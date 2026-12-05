@@ -22,11 +22,16 @@
 // 2 bad command-line arguments.
 //
 // Commands (also shown by typing 'help' inside the program):
-//   buy <price> <qty> [tif]   limit buy,   e.g. buy 100.50 25
-//   sell <price> <qty> [tif]  limit sell,  e.g. sell 101.00 10 fok
-//                             tif = gtc (default) | fak/ioc | fok | gfd
+//   buy <price> <qty> [tif] [post]   limit buy,   e.g. buy 100.50 25
+//   sell <price> <qty> [tif] [post]  limit sell,  e.g. sell 101.00 10 fok
+//                             tif = gtc (default) | fak/ioc | fok | gfd;
+//                             post = post-only (gtc/gfd only): rejected
+//                             instead of trading if it would cross
 //   market buy <qty>          market buy,  e.g. market buy 15
 //   market sell <qty>         market sell, e.g. market sell 15
+//   modify <id> <price> <qty> cancel-replace a resting order: a lower qty at
+//                             the same price keeps its queue priority, any
+//                             other change moves it to the back (and may trade)
 //   cancel <id>               cancel a resting order by id
 //   reduce <id> <qty>         shrink a resting order to <qty>, keeping its queue priority
 //   advanceday                end the trading day (prunes gfd orders)
@@ -34,6 +39,7 @@
 //   orders [n]                list resting orders one by one, in matching
 //                             order (default: up to 20 per side)
 //   trades [n]                show the last n trades (default 10)
+//   last                      the last order's execution report
 //   help                      show the command list
 //   quit / exit               leave
 //
@@ -44,6 +50,7 @@
 
 #include "cli_format.h"
 
+#include "orderbook/engine.h"
 #include "orderbook/fast_order_book.h"
 #include "orderbook/order_book.h"
 
@@ -147,7 +154,7 @@ std::string_view rejectReason(const std::exception& e) {
 // Each column is as wide as its default or its widest value in this
 // snapshot, whichever is larger, and columns are always separated by a
 // space, so even 20-digit quantities and prices never run together.
-template <typename Engine>
+template <OrderEngine Engine>
 void printBook(const Engine& book, size_t depth, bool useColor) {
     const auto asks = book.askLevels(depth);
     const auto bids = book.bidLevels(depth);
@@ -193,17 +200,18 @@ void printBook(const Engine& book, size_t depth, bool useColor) {
 
 // Per-order (L3) view: every resting order, in the order an incoming order
 // would match it (best price first, then arrival order within a price).
-template <typename Engine>
+template <OrderEngine Engine>
 void printOrders(const Engine& book, size_t perSide, bool useColor) {
     const auto askOrders = book.orders(Side::Sell, perSide);
     const auto bidOrders = book.orders(Side::Buy, perSide);
 
-    size_t idW = 10, priceW = 12, qtyW = 10, seqW = 10;
+    size_t idW = 10, priceW = 12, qtyW = 10, tifW = 3, seqW = 10;
     for (const auto* list : {&askOrders, &bidOrders}) {
         for (const Order& o : *list) {
             idW = std::max(idW, std::to_string(o.id).size());
             priceW = std::max(priceW, formatTicks(o.price).size());
             qtyW = std::max(qtyW, std::to_string(o.quantity).size());
+            tifW = std::max(tifW, orderTifLabel(o).size());
             seqW = std::max(seqW, std::to_string(o.sequence).size());
         }
     }
@@ -215,11 +223,11 @@ void printOrders(const Engine& book, size_t perSide, bool useColor) {
             return;
         }
         std::cout << padLeft("ID", idW) << ' ' << padLeft("PRICE", priceW) << ' ' << padLeft("QTY", qtyW) << ' '
-                  << padLeft("TIF", 3) << ' ' << padLeft("SEQ", seqW) << "\n";
+                  << padLeft("TIF", tifW) << ' ' << padLeft("SEQ", seqW) << "\n";
         for (const Order& o : orders) {
             std::cout << wrap(padLeft(std::to_string(o.id), idW) + ' ' + padLeft(formatTicks(o.price), priceW) + ' '
-                                  + padLeft(std::to_string(o.quantity), qtyW) + ' ' + tifName(o.tif) + ' '
-                                  + padLeft(std::to_string(o.sequence), seqW),
+                                  + padLeft(std::to_string(o.quantity), qtyW) + ' ' + padLeft(orderTifLabel(o), tifW)
+                                  + ' ' + padLeft(std::to_string(o.sequence), seqW),
                               code, useColor)
                       << "\n";
         }
@@ -236,17 +244,67 @@ void printTrade(const Trade& t, bool useColor) {
     std::cout << wrap(oss.str(), Ansi::Yellow, useColor) << "\n";
 }
 
+void printReport(const ExecutionReport& r) {
+    if (r.status == ExecutionStatus::None) {
+        std::cout << "(no orders yet)\n";
+        return;
+    }
+    std::cout << "last: order #" << r.id << "  " << executionStatusName(r.status) << "  filled " << r.filled
+              << ", resting " << r.rested << ", canceled " << r.canceled << "\n";
+}
+
+// One line describing what happened to the order just submitted or modified,
+// straight from the engine's execution report.
+void printOutcome(const ExecutionReport& r, bool isMarket) {
+    const Quantity total = r.filled + r.rested + r.canceled;
+    switch (r.status) {
+        case ExecutionStatus::Filled:
+            std::cout << "  fully filled\n";
+            break;
+        case ExecutionStatus::Resting:
+            std::cout << "  no match -- resting in the book\n";
+            break;
+        case ExecutionStatus::PartiallyFilled:
+            std::cout << "  " << r.filled << " filled, " << r.rested << " resting in the book\n";
+            break;
+        case ExecutionStatus::Canceled:
+            if (isMarket) {
+                std::cout << "  filled " << r.filled << " of " << total << "; remaining " << r.canceled
+                          << " could not be filled and was dropped\n";
+            } else if (r.filled == 0) {
+                std::cout << "  no match -- nothing to fill, order dropped\n";
+            } else {
+                std::cout << "  " << r.filled << " filled, " << r.canceled << " dropped (not resting)\n";
+            }
+            break;
+        case ExecutionStatus::Killed:
+            std::cout << "  rejected -- not enough liquidity to fill all " << total << " immediately\n";
+            break;
+        case ExecutionStatus::RejectedPostOnly:
+            std::cout << "  rejected -- post-only order would trade immediately; nothing changed\n";
+            break;
+        case ExecutionStatus::None:
+            break;
+    }
+}
+
 void printHelp(std::ostream& out) {
     out <<
         "Commands:\n"
-        "  buy <price> <qty> [tif]   limit buy,   e.g. buy 100.50 25 fok\n"
-        "  sell <price> <qty> [tif]  limit sell,  e.g. sell 101.00 10 fak\n"
+        "  buy <price> <qty> [tif] [post]   limit buy,  e.g. buy 100.50 25 fok\n"
+        "  sell <price> <qty> [tif] [post]  limit sell, e.g. sell 101.00 10 fak\n"
         "     tif is gtc (default, rests until filled/canceled), fak/ioc\n"
         "     (fill what's available now, drop the rest), fok (fill the\n"
         "     whole order right now or reject it entirely -- never partial),\n"
-        "     or gfd (rests like gtc, but pruned by 'advanceday')\n"
+        "     or gfd (rests like gtc, but pruned by 'advanceday').\n"
+        "     post makes it post-only (gtc/gfd only): if it would trade\n"
+        "     right away it is rejected instead, e.g. buy 100.50 25 post\n"
         "  market buy <qty>      market buy,  e.g. market buy 15\n"
         "  market sell <qty>     market sell, e.g. market sell 15\n"
+        "  modify <id> <price> <qty>  replace a resting order's price and\n"
+        "                        remaining qty: a lower qty at the same price\n"
+        "                        keeps its place in the queue; anything else\n"
+        "                        moves it to the back and may trade\n"
         "  cancel <id>           cancel a resting order by id\n"
         "  reduce <id> <qty>     shrink a resting order to <qty> (keeps its\n"
         "                        place in the queue)\n"
@@ -256,6 +314,7 @@ void printHelp(std::ostream& out) {
         "  orders [n]            list resting orders one by one in matching\n"
         "                        order (default: up to 20 per side)\n"
         "  trades [n]            show the last n trades (default 10)\n"
+        "  last                  execution report of the last order or modify\n"
         "  help                  show this message\n"
         "  quit / exit           leave\n"
         "Prices are dollars with at most two decimals; ids, quantities and\n"
@@ -298,7 +357,7 @@ void printUsage(std::ostream& out) {
 // not resting in the book, so the CLI keeps working however many orders it
 // has seen. The id is only "used" once the engine accepts the order: after
 // a rejection the next order gets the same id.
-template <typename Engine>
+template <OrderEngine Engine>
 void runSession(Engine& book, bool useColor, OrderId idLimit) {
     std::vector<Trade> tape;
     OrderId nextId = 1;
@@ -366,6 +425,42 @@ void runSession(Engine& book, bool useColor, OrderId idLimit) {
                     const size_t start = (tape.size() > *n) ? tape.size() - *n : 0;
                     for (size_t i = start; i < tape.size(); ++i) printTrade(tape[i], useColor);
                 }
+            } else if (cmd == "last") {
+                if (!args.empty()) {
+                    std::cout << "usage: last\n";
+                    continue;
+                }
+                printReport(book.lastExecution());
+            } else if (cmd == "modify") {
+                const bool arity = args.size() == 3;
+                const auto id = arity ? parseId(args[0]) : std::nullopt;
+                const auto price = arity ? parsePrice(args[1]) : std::nullopt;
+                const auto qty = arity ? parseQuantity(args[2]) : std::nullopt;
+                if (!id || !price || !qty || *qty == 0) {
+                    std::cout << "usage: modify <id> <price> <qty>,  e.g. modify 3 100.25 40\n";
+                    continue;
+                }
+                const auto before = book.findOrder(*id);
+                const auto trades = book.modifyOrder(*id, *price, *qty);
+                if (!trades) {
+                    std::cout << "no resting order #" << *id << " (already filled, canceled, or never existed)\n";
+                    continue;
+                }
+                const ExecutionReport& report = book.lastExecution();
+                std::cout << "order #" << *id << "  modify to " << *qty << " @ " << formatTicks(*price) << "\n";
+                for (const auto& t : *trades) {
+                    printTrade(t, useColor);
+                    tape.push_back(t);
+                }
+                if (report.status == ExecutionStatus::Resting) {
+                    const auto after = book.findOrder(*id);
+                    const bool kept = before && after && after->sequence == before->sequence;
+                    std::cout << (kept ? "  resting, kept its place in the queue\n"
+                                       : "  no match -- resting at the back of the queue\n");
+                } else {
+                    printOutcome(report, false);
+                }
+                printBook(book, defaultDepth, useColor);
             } else if (cmd == "cancel") {
                 const auto id = (args.size() == 1) ? parseId(args[0]) : std::nullopt;
                 if (!id) {
@@ -419,26 +514,22 @@ void runSession(Engine& book, bool useColor, OrderId idLimit) {
                 nextId = *id + 1; // only an accepted order uses up its id
 
                 std::cout << "order #" << *id << "  market " << sideStr << " " << *qty << "\n";
-                Quantity filled = 0;
                 for (const auto& t : trades) {
                     printTrade(t, useColor);
                     tape.push_back(t);
-                    filled += t.quantity;
                 }
-                if (filled < *qty) {
-                    std::cout << "  filled " << filled << " of " << *qty << "; remaining " << (*qty - filled)
-                              << " could not be filled and was dropped\n";
-                } else {
-                    std::cout << "  fully filled\n";
-                }
+                printOutcome(book.lastExecution(), true);
                 printBook(book, defaultDepth, useColor);
             } else if (cmd == "buy" || cmd == "sell") {
+                // An optional trailing 'post' makes the order post-only.
+                const bool postOnly = (args.size() == 3 || args.size() == 4) && toLower(args.back()) == "post";
+                if (postOnly) args.pop_back();
                 const bool arity = args.size() == 2 || args.size() == 3;
                 const auto price = arity ? parsePrice(args[0]) : std::nullopt;
                 const auto qty = arity ? parseQuantity(args[1]) : std::nullopt;
                 const auto tif = arity ? parseTif(args.size() == 3 ? args[2] : std::string()) : std::nullopt;
                 if (!price || !qty || *qty == 0 || !tif) {
-                    std::cout << "usage: " << cmd << " <price> <qty> [gtc|fak|fok|gfd],  e.g. " << cmd
+                    std::cout << "usage: " << cmd << " <price> <qty> [gtc|fak|fok|gfd] [post],  e.g. " << cmd
                               << " 100.50 25 fok\n";
                     continue;
                 }
@@ -449,52 +540,28 @@ void runSession(Engine& book, bool useColor, OrderId idLimit) {
                     continue;
                 }
                 const Side side = (cmd == "buy") ? Side::Buy : Side::Sell;
-                const auto trades = book.addLimitOrder(*id, side, *price, *qty, *tif);
+                const auto trades = book.addLimitOrder(*id, side, *price, *qty, OrderOptions{*tif, postOnly});
                 nextId = *id + 1; // only an accepted order uses up its id
 
                 std::cout << "order #" << *id << "  " << cmd << " " << *qty << " @ " << formatTicks(*price) << "  ["
-                          << tifName(*tif) << "]\n";
+                          << tifName(*tif) << (postOnly ? " post" : "") << "]\n";
 
-                Quantity filled = 0;
                 for (const auto& t : trades) {
                     printTrade(t, useColor);
                     tape.push_back(t);
-                    filled += t.quantity;
                 }
-
-                if (*tif == TimeInForce::FillOrKill) {
-                    // FillOrKill either fully fills or never touches the book at
-                    // all -- an empty trades list here specifically means rejected,
-                    // not "matched zero of several attempted fills".
-                    if (trades.empty()) {
-                        std::cout << "  rejected -- not enough liquidity to fill all " << *qty << " immediately\n";
-                    } else {
-                        std::cout << "  fully filled\n";
-                    }
-                } else if (*tif == TimeInForce::FillAndKill) {
-                    if (filled == 0) {
-                        std::cout << "  no match -- nothing to fill, order dropped\n";
-                    } else if (filled < *qty) {
-                        std::cout << "  " << filled << " filled, " << (*qty - filled) << " dropped (not resting)\n";
-                    } else {
-                        std::cout << "  fully filled\n";
-                    }
-                } else {
-                    if (filled == 0) {
-                        std::cout << "  no match -- resting in the book\n";
-                    } else if (filled < *qty) {
-                        std::cout << "  " << filled << " filled, " << (*qty - filled) << " resting in the book\n";
-                    } else {
-                        std::cout << "  fully filled\n";
-                    }
-                }
+                // The engine's report tells a killed FillOrKill or a rejected
+                // post-only order apart from an order that simply found
+                // nothing to trade with.
+                printOutcome(book.lastExecution(), false);
                 printBook(book, defaultDepth, useColor);
             } else {
                 std::cout << "unknown command '" << cmd << "' -- type 'help' for the list\n";
             }
         } catch (const std::exception& e) {
-            // Engines report invalid orders via std::invalid_argument,
-            // std::out_of_range (price outside the ladder or the price domain),
+            // Engines report invalid orders via std::invalid_argument (also
+            // post-only with fak/fok), std::out_of_range (price outside the
+            // ladder or the price domain),
             // std::overflow_error (the price level's total would pass 2^64-1)
             // and std::length_error (fast engine's pool is full). Anything else
             // is caught too, so one bad command never kills the session. The

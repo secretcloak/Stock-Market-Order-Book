@@ -19,8 +19,28 @@ interactive terminal front-end, and tests that check the two engines against eac
   | `FillAndKill` (IOC) | fills what it can right now and drops the rest |
   | `FillOrKill` | fills completely right now, or is rejected without touching the book |
   | `GoodForDay` | rests like GTC, but is canceled by `advanceToNextDay()` |
-- **Order management:** cancel by id, and reduce quantity in place (the order keeps
-  its place in the queue).
+- **Post-only (maker-only) orders:** `addLimitOrder(id, side, price, qty,
+  OrderOptions{.tif = ..., .postOnly = true})`. A post-only order that would
+  trade on arrival (a buy at or above the best ask, a sell at or below the best
+  bid) is not entered at all; otherwise it rests like any GTC/GFD order and keeps
+  the flag (`Order::postOnly`). Post-only with FillAndKill or FillOrKill throws
+  `std::invalid_argument`. Reject-only: the price is never adjusted.
+- **Order management:** cancel by id, reduce quantity in place (the order keeps
+  its place in the queue), and `modifyOrder(id, newPrice, newQuantity)`
+  (cancel-replace). `newQuantity` is the new open (leaves) quantity, not a
+  FIX-style total that counts earlier fills; side and TIF cannot change. A
+  smaller or equal quantity at the same price keeps the order's sequence and
+  queue position; any other change gives it a new sequence number and matches it
+  like a new incoming order with the same id (it may trade; the remainder rests
+  at the back of its level). An id that is not resting returns `std::nullopt`;
+  a post-only order moved to a crossing price is not modified and reports
+  `RejectedPostOnly`.
+- **Execution reports:** `lastExecution()` describes the last accepted
+  `addLimitOrder` / `addMarketOrder` / `modifyOrder`: the id, a status
+  (`Resting`, `PartiallyFilled`, `Filled`, `Canceled` for a FAK or market
+  remainder, `Killed` for a FillOrKill that could not fill, `RejectedPostOnly`)
+  and the filled, rested and canceled quantities, which always add up to the
+  submitted (or new) quantity. A call that throws leaves it unchanged.
 - **Market data:** best bid and ask, spread, and aggregated depth per price level.
 - **Per-order (L3) view:** `findOrder(id)`, `forEachOrder(side, f)` and
   `orders(side, n)` show every resting order in matching order (best price
@@ -47,10 +67,16 @@ interactive terminal front-end, and tests that check the two engines against eac
 | Constraints | any price in `[kMinValidPrice, kMaxValidPrice]` (about +/-4.6e18 ticks), any id | price must be within the ladder (`std::out_of_range` otherwise); ids must be `< maxOrderId` |
 | Trades returned as | `std::vector<Trade>` | `std::span<const Trade>`, valid until the next call |
 | Copy / move | move-only | neither copyable nor movable |
+| `modifyOrder` returns | `std::optional<std::vector<Trade>>` | `std::optional<std::span<const Trade>>` |
 | Extras | | lock-free `publishedTouch()` (a consistent bid/ask pair) and `publishedBestBid()/publishedBestAsk()` that other threads can read |
 
 Neither engine is thread-safe for mutation. Each book is meant to be owned by
 one matching thread.
+
+Both satisfy the `orderbook::OrderEngine` concept (`include/orderbook/engine.h`):
+the same members with the same `[[nodiscard]]`/`noexcept`, trade results as a
+contiguous range of `Trade`. The CLI, the tests and the benchmark are written
+once as templates constrained by it.
 
 ## Limits and guarantees
 
@@ -67,14 +93,20 @@ one matching thread.
   FillAndKill, FillOrKill and market orders never rest, so they are never
   rejected by this rule. Every level total and depth figure is therefore exact.
 - **Error precedence:** `std::out_of_range` (price, then `FastOrderBook`'s id
-  bound), then `std::invalid_argument` (zero quantity, resting id), then
-  `std::overflow_error`. A rejected order consumes no sequence number.
+  bound), then `std::invalid_argument` (zero quantity, resting id, post-only with
+  FAK/FOK), then `std::overflow_error`. A rejected order consumes no sequence
+  number; neither does a killed FillOrKill or a rejected post-only order.
+  `modifyOrder` checks the price (`std::out_of_range`), then `newQuantity == 0`
+  (`std::invalid_argument`), then whether the id rests (`std::nullopt`), then,
+  only when the order loses priority, the level-total rule at the new price, not
+  counting the order itself (`std::overflow_error`).
 - **Exceptions:** `cancelOrder`, `reduceOrder` and `advanceToNextDay` are
   `noexcept` in both engines (and `FastOrderBook`'s never allocate).
-  `FastOrderBook::addLimitOrder/addMarketOrder` give the strong guarantee: if they
-  throw (including `std::bad_alloc`), nothing changed, not even the next sequence
-  number. `OrderBook`'s give the basic guarantee under `std::bad_alloc`: the book
-  stays consistent, but the trades of the failed call are lost.
+  `FastOrderBook::addLimitOrder/addMarketOrder/modifyOrder` give the strong
+  guarantee: if they throw (including `std::bad_alloc`), nothing changed, not even
+  the next sequence number. `OrderBook`'s give the basic guarantee under
+  `std::bad_alloc`: the book stays consistent, but the trades of the failed call
+  are lost (and a modified order may be gone).
 - **Copy/move:** `OrderBook` is move-only (a copy would share list iterators with
   its source). `FastOrderBook` is neither copyable nor movable, because of the
   published touch's atomics.
@@ -86,7 +118,7 @@ one matching thread.
 ## Layout
 
 ```
-include/orderbook/   public headers (order_book.h, fast_order_book.h)
+include/orderbook/   public headers (order_book.h, fast_order_book.h, engine.h)
 src/                 engine implementations
 apps/                orderbook_cli.cpp: interactive terminal front-end,
                      cli_format.h: its parsing/formatting helpers
@@ -140,15 +172,17 @@ any number of orders. If all N-1 ids are resting it says
 the reuse, an id identifies an order only while it rests.
 
 ```
-buy <price> <qty> [tif]    limit buy,  e.g. buy 100.50 25        (tif: gtc | fak/ioc | fok | gfd)
-sell <price> <qty> [tif]   limit sell, e.g. sell 101 10 fok
+buy <price> <qty> [tif] [post]   limit buy,  e.g. buy 100.50 25   (tif: gtc | fak/ioc | fok | gfd)
+sell <price> <qty> [tif] [post]  limit sell, e.g. sell 101 10 fok, sell 101 10 gfd post
 market buy|sell <qty>      market order
+modify <id> <price> <qty>  cancel-replace a resting order (see modifyOrder above)
 cancel <id>                cancel a resting order
 reduce <id> <qty>          shrink a resting order (keeps queue priority)
 advanceday                 end the trading day (prunes gfd orders)
 book [depth]               show the book
 orders [n]                 list resting orders one by one (up to n per side)
 trades [n]                 show the last n trades
+last                       execution report of the last order or modify
 help, quit
 ```
 
@@ -163,16 +197,18 @@ fit their values. Colours are turned off when output isn't a terminal, or when
 ## Tests
 
 - **`unit_tests`** runs every scenario against **both** engines: price and time
-  priority, partial fills, cancel/reduce, market orders, every TIF, input
-  validation, and regression tests for the bugs fixed in this version.
+  priority, partial fills, cancel/reduce/modify, market orders, every TIF,
+  post-only orders, every execution-report status, input validation, and
+  regression tests for the bugs fixed in this version.
   Every templated test runs `FastOrderBook` on a ladder with a negative
   `minPrice`; FAK/FOK/GFD scenarios run for both sides; the invariant checker is
   tested by corrupting each engine's private state on purpose.
 - **`differential_test`** is a randomized fuzz test. It applies random operations
   in lockstep to both engines and to an independent brute-force oracle:
-  well-formed orders, reused ids, duplicate and zero-quantity orders, sweeps,
-  cancels, reduces and day rolls. After every operation it compares trades
-  (including sequence numbers), accept/reject decisions and exception types,
+  well-formed orders, post-only orders (and invalid post-only FAK/FOK), reused
+  ids, duplicate and zero-quantity orders, sweeps, cancels, reduces, modifies and
+  day rolls. After every operation it compares trades (including sequence
+  numbers), accept/reject decisions and exception types, `lastExecution()`,
   best prices, depth, the full per-order queues and `findOrder`, and runs
   `checkInvariants()` on both engines. Workload profiles cover a wide ladder, a
   narrow band, ladder edges and 64-bit word boundaries, a 2-level ladder, heavy
@@ -184,9 +220,9 @@ fit their values. Colours are turned off when output isn't a terminal, or when
 - **`alloc_failure_test`** replaces the global `operator new` to make every
   allocation of scripted calls fail in turn, and checks that both books stay
   consistent (and that `FastOrderBook` is unchanged, strong guarantee). It also
-  checks that cancel/reduce/day rolls never allocate, that bad `FastOrderBook`
-  ladders are rejected before allocating, and that depth queries allocate only
-  what they return.
+  checks that cancel/reduce/day rolls and in-place modifies never allocate, that
+  bad `FastOrderBook` ladders are rejected before allocating, and that depth
+  queries allocate only what they return.
 - **`torn_touch_test`** (ctest `torn_touch`) runs a writer thread against a reader
   thread polling `publishedTouch()`, and fails if the reader ever sees a crossed
   pair or one the book was never in. It is written to run under ThreadSanitizer.
@@ -197,8 +233,9 @@ fit their values. Colours are turned off when output isn't a terminal, or when
   output with checked-in expected files, for `--fast` and `--classic`, plus exit
   codes and messages for bad arguments: id reuse with `--max-order-id 5`, strict
   id parsing, exact prices and column widths, huge quantities and the
-  level-overflow rejection, CRLF input and a missing final newline, and a
-  2,000-command random script whose output must be identical on both engines.
+  level-overflow rejection, CRLF input and a missing final newline, `modify`,
+  `post` and `last`, and two 2,000-command random scripts (the second with
+  post-only orders and modifies) whose output must be identical on both engines.
   See `tests/cli/README.md` for the case format.
 - **`benchmark`** (not part of the test suite, apart from a short smoke run)
   replays deterministic workloads (`mix`, `churn`, `sweep`, `fok`, `mixwide`,
