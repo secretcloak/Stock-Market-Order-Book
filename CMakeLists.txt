@@ -53,6 +53,39 @@ if(BUILD_TESTING)
     target_compile_options(differential_test PRIVATE ${ORDERBOOK_WARNINGS})
     add_test(NAME differential_test COMMAND differential_test)
 
+    # Replaces the global operator new to fail every allocation of scripted
+    # calls in turn: exception safety, and allocation-free cancel/reduce.
+    add_executable(alloc_failure_test tests/alloc_failure_test.cpp)
+    target_link_libraries(alloc_failure_test PRIVATE orderbook)
+    target_compile_options(alloc_failure_test PRIVATE ${ORDERBOOK_WARNINGS})
+    add_test(NAME alloc_failure_test COMMAND alloc_failure_test)
+
+    # A reader thread must never see a torn (crossed or never-existing)
+    # published touch. Also meant to run under ThreadSanitizer.
+    find_package(Threads REQUIRED)
+    add_executable(torn_touch_test tests/torn_touch_test.cpp)
+    target_link_libraries(torn_touch_test PRIVATE orderbook Threads::Threads)
+    target_compile_options(torn_touch_test PRIVATE ${ORDERBOOK_WARNINGS})
+    add_test(NAME torn_touch COMMAND torn_touch_test)
+    set_tests_properties(torn_touch PROPERTIES TIMEOUT 300)
+
+    # Timing regression test for the empty-side bitmap rescan: optimized
+    # (Release) builds only, label "perf", and not with per-call invariant
+    # checks. The executable is always built.
+    add_executable(perf_one_sided tests/perf_one_sided.cpp)
+    target_link_libraries(perf_one_sided PRIVATE orderbook)
+    target_compile_options(perf_one_sided PRIVATE ${ORDERBOOK_WARNINGS})
+    if(NOT ORDERBOOK_CHECK_INVARIANTS)
+        get_property(ORDERBOOK_MULTI_CONFIG GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+        if(ORDERBOOK_MULTI_CONFIG)
+            add_test(NAME perf_one_sided COMMAND perf_one_sided CONFIGURATIONS Release)
+            set_tests_properties(perf_one_sided PROPERTIES LABELS perf)
+        elseif(CMAKE_BUILD_TYPE STREQUAL "Release")
+            add_test(NAME perf_one_sided COMMAND perf_one_sided)
+            set_tests_properties(perf_one_sided PROPERTIES LABELS perf)
+        endif()
+    endif()
+
     # Short benchmark run: timing is not asserted, but it exits non-zero if
     # the two engines' result checksums disagree on any workload. Skipped when
     # every call re-verifies the whole book: the benchmark's books hold tens of

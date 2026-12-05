@@ -208,10 +208,11 @@ int main(int argc, char** argv) {
                           << " --seed " << seed << " -v\n";
             }
         }
-        std::printf("%-10s seeds=%lld ops/seed=%d ops=%lld trades=%lld rejects=%lld fokKills=%lld maxResting=%zu "
-                    "maxQueue=%zu failedSeeds=%d (%.1fs)\n",
-                    p.name, st.seeds + profileFailures, cfg.ops, st.ops, st.trades, st.rejects, st.fokKills,
-                    st.maxResting, st.maxQueue, profileFailures, elapsed() - profileStart);
+        std::printf("%-10s seeds=%lld ops/seed=%d ops=%lld trades=%lld rejects=%lld (overflow=%lld domain=%lld) "
+                    "fokKills=%lld maxResting=%zu maxQueue=%zu failedSeeds=%d (%.1fs)\n",
+                    p.name, st.seeds + profileFailures, cfg.ops, st.ops, st.trades, st.rejects, st.overflowRejects,
+                    st.domainRejects, st.fokKills, st.maxResting, st.maxQueue, profileFailures,
+                    elapsed() - profileStart);
         std::fflush(stdout);
         failedSeeds += profileFailures;
         totalOps += st.ops;

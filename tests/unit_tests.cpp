@@ -27,9 +27,27 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 using namespace orderbook;
+
+// BF2: OrderBook is move-only (a copy would share std::list iterators with
+// its source); FastOrderBook is pinned in place by its atomics.
+static_assert(!std::is_copy_constructible_v<OrderBook> && !std::is_copy_assignable_v<OrderBook>);
+static_assert(std::is_move_constructible_v<OrderBook> && std::is_move_assignable_v<OrderBook>);
+static_assert(!std::is_copy_constructible_v<FastOrderBook> && !std::is_copy_assignable_v<FastOrderBook>);
+static_assert(!std::is_move_constructible_v<FastOrderBook> && !std::is_move_assignable_v<FastOrderBook>);
+
+// BF5: removing orders never throws, in either engine.
+static_assert(noexcept(std::declval<OrderBook&>().cancelOrder(0)));
+static_assert(noexcept(std::declval<OrderBook&>().reduceOrder(0, 0)));
+static_assert(noexcept(std::declval<OrderBook&>().advanceToNextDay()));
+static_assert(noexcept(std::declval<FastOrderBook&>().cancelOrder(0)));
+static_assert(noexcept(std::declval<FastOrderBook&>().reduceOrder(0, 0)));
+static_assert(noexcept(std::declval<FastOrderBook&>().advanceToNextDay()));
+static_assert(noexcept(std::declval<const FastOrderBook&>().publishedTouch()));
 
 namespace {
 
@@ -70,6 +88,31 @@ bool throwsOutOfRange(Fn&& fn) {
     }
     return false;
 }
+
+template <typename Fn>
+bool throwsOverflow(Fn&& fn) {
+    try {
+        fn();
+    } catch (const std::overflow_error&) {
+        return true;
+    } catch (...) {
+        return false;
+    }
+    return false;
+}
+
+template <typename Fn>
+bool throwsNothing(Fn&& fn) {
+    try {
+        fn();
+    } catch (...) {
+        return false;
+    }
+    return true;
+}
+
+constexpr Quantity kTwo63 = Quantity{1} << 63;
+constexpr Quantity kQtyMax = std::numeric_limits<Quantity>::max();
 
 constexpr Price kFastMin = -50'000;
 constexpr Price kFastMax = 150'000;
@@ -258,7 +301,26 @@ void test_ask_levels_truncate_to_depth() {
     auto two = book.askLevels(2);
     CHECK(two.size() == 2 && two[0].price == 10000 && two[1].price == 10100);
     CHECK(book.askLevels(3).size() == 3 && book.askLevels(4).size() == 3);
+    auto all = book.askLevels(std::numeric_limits<size_t>::max());
+    CHECK(all.size() == 3 && all[2].price == 10200 && all[2].totalQuantity == 1);
     CHECK(book.bidLevels(0).empty());
+}
+
+// BF4: the bid-side mirror of the above.
+template <typename Engine>
+void test_bid_levels_truncate_to_depth() {
+    auto book = makeBook<Engine>();
+    limit(book, 1, Side::Buy, 9800, 1);
+    limit(book, 2, Side::Buy, 10000, 2);
+    limit(book, 3, Side::Buy, 9900, 3);
+    CHECK(book.bidLevels(0).empty());
+    auto one = book.bidLevels(1);
+    CHECK(one.size() == 1 && one[0].price == 10000 && one[0].totalQuantity == 2);
+    auto two = book.bidLevels(2);
+    CHECK(two.size() == 2 && two[0].price == 10000 && two[1].price == 9900);
+    auto all = book.bidLevels(std::numeric_limits<size_t>::max());
+    CHECK(all.size() == 3 && all[2].price == 9800 && all[2].totalQuantity == 1);
+    CHECK(book.askLevels(std::numeric_limits<size_t>::max()).empty());
 }
 
 template <typename Engine>
@@ -680,6 +742,106 @@ void test_l3_orders_best_price_first_on_both_sides() {
     CHECK(!book.findOrder(std::numeric_limits<OrderId>::max()).has_value());
 }
 
+// ---- per-level quantity overflow (BF6) -----------------------------------
+// A GTC/GFD order is rejected with std::overflow_error, book untouched and no
+// sequence consumed, when the SAME-side total already resting at its price
+// plus its quantity would exceed 2^64-1. Identical in both engines.
+
+template <typename Engine>
+void test_level_total_overflow_is_rejected() {
+    auto book = makeBook<Engine>();
+    limit(book, 1, Side::Sell, 10000, kTwo63);
+    CHECK(throwsOverflow([&] { (void)book.addLimitOrder(2, Side::Sell, 10000, kTwo63); }));
+    CHECK(book.orderCount() == 1);
+    auto asks = book.askLevels(1);
+    CHECK(asks.size() == 1 && asks[0].totalQuantity == kTwo63 && asks[0].orderCount == 1);
+    CHECK(invariantsHold(book));
+    // Precedence: a resting id is invalid_argument even when it would also overflow.
+    CHECK(throwsInvalidArgument([&] { (void)book.addLimitOrder(1, Side::Sell, 10000, kTwo63); }));
+    // No sequence was consumed: order 3 gets sequence 2 and its trade sequence 3.
+    auto trades = limit(book, 3, Side::Buy, 10000, 1);
+    CHECK(trades.size() == 1 && trades[0].sequence == 3);
+    // The rejected id was never used, so it is free.
+    limit(book, 2, Side::Sell, 10001, kTwo63);
+    CHECK(book.orderCount() == 2);
+}
+
+template <typename Engine>
+void test_level_total_exactly_max_is_accepted() {
+    auto book = makeBook<Engine>();
+    limit(book, 1, Side::Sell, 10000, kTwo63);
+    limit(book, 2, Side::Sell, 10000, kTwo63 - 1);
+    auto asks = book.askLevels(std::numeric_limits<size_t>::max());
+    CHECK(asks.size() == 1 && asks[0].totalQuantity == kQtyMax && asks[0].orderCount == 2);
+    auto fok = limit(book, 3, Side::Buy, 10000, 5, TimeInForce::FillOrKill);
+    CHECK(fok.size() == 1 && fok[0].restingOrderId == 1 && fok[0].quantity == 5);
+    auto fak = limit(book, 4, Side::Buy, 10000, 5, TimeInForce::FillAndKill);
+    CHECK(fak.size() == 1 && fak[0].restingOrderId == 1 && fak[0].quantity == 5);
+    asks = book.askLevels(1);
+    CHECK(asks.size() == 1 && asks[0].totalQuantity == kQtyMax - 10);
+}
+
+template <typename Engine>
+void test_fok_for_a_full_level_fills_completely() {
+    auto book = makeBook<Engine>();
+    limit(book, 1, Side::Sell, 10000, kTwo63);
+    limit(book, 2, Side::Sell, 10000, kTwo63 - 1);
+    auto trades = limit(book, 3, Side::Buy, 10000, kQtyMax, TimeInForce::FillOrKill);
+    CHECK(trades.size() == 2);
+    if (trades.size() == 2) {
+        CHECK(trades[0].restingOrderId == 1 && trades[0].quantity == kTwo63);
+        CHECK(trades[1].restingOrderId == 2 && trades[1].quantity == kTwo63 - 1);
+    }
+    CHECK(book.orderCount() == 0);
+}
+
+template <typename Engine>
+void test_non_resting_orders_are_never_overflow_rejected() {
+    auto book = makeBook<Engine>();
+    limit(book, 1, Side::Sell, 10000, kTwo63);
+    limit(book, 2, Side::Sell, 10000, kTwo63 - 1); // the ask level is full: 2^64-1
+    // Same side, same price, maximal quantity: none of these can rest.
+    CHECK(throwsNothing([&] { CHECK(toVec(book.addLimitOrder(3, Side::Sell, 10000, kQtyMax, TimeInForce::FillAndKill)).empty()); }));
+    CHECK(throwsNothing([&] { CHECK(toVec(book.addLimitOrder(4, Side::Sell, 10000, kQtyMax, TimeInForce::FillOrKill)).empty()); }));
+    CHECK(throwsNothing([&] { CHECK(toVec(book.addMarketOrder(5, Side::Sell, kQtyMax)).empty()); }));
+    CHECK(book.orderCount() == 2 && invariantsHold(book));
+    std::vector<Trade> sweep;
+    CHECK(throwsNothing([&] { sweep = toVec(book.addMarketOrder(6, Side::Buy, kQtyMax)); }));
+    CHECK(sweep.size() == 2 && totalQty(sweep) == kQtyMax && book.orderCount() == 0);
+}
+
+template <typename Engine>
+void test_overflow_rule_ignores_the_opposite_side() {
+    auto book = makeBook<Engine>();
+    limit(book, 1, Side::Sell, 10000, kTwo63);
+    // The level holds 2^63 of asks; they are not the buyer's own side.
+    auto trades = limit(book, 2, Side::Buy, 10000, kTwo63);
+    CHECK(trades.size() == 1 && trades[0].quantity == kTwo63 && book.orderCount() == 0);
+    // A full ask level, then a maximal buy at that price: it takes everything.
+    limit(book, 3, Side::Sell, 10000, kTwo63);
+    limit(book, 4, Side::Sell, 10000, kTwo63 - 1);
+    auto all = limit(book, 5, Side::Buy, 10000, kQtyMax);
+    CHECK(all.size() == 2 && book.orderCount() == 0);
+    // A maximal buy that crosses a small ask rests its remainder at that price.
+    limit(book, 6, Side::Sell, 10000, 10);
+    auto part = limit(book, 7, Side::Buy, 10000, kQtyMax);
+    CHECK(part.size() == 1 && part[0].quantity == 10);
+    auto bids = book.bidLevels(1);
+    CHECK(bids.size() == 1 && bids[0].price == 10000 && bids[0].totalQuantity == kQtyMax - 10);
+}
+
+template <typename Engine>
+void test_overflow_rule_applies_to_good_for_day(Side s) {
+    auto book = makeBook<Engine>();
+    limit(book, 1, s, 10000, kTwo63, TimeInForce::GoodForDay);
+    CHECK(throwsOverflow([&] { (void)book.addLimitOrder(2, s, 10000, kTwo63, TimeInForce::GoodForDay); }));
+    CHECK(throwsOverflow([&] { (void)book.addLimitOrder(2, s, 10000, kTwo63, TimeInForce::GoodTillCancel); }));
+    limit(book, 2, s, 10000, kTwo63 - 1, TimeInForce::GoodForDay); // exactly 2^64-1 is fine
+    CHECK(book.orderCount() == 2 && invariantsHold(book));
+    CHECK(book.advanceToNextDay() == 2);
+    CHECK(book.orderCount() == 0);
+}
+
 template <typename Engine>
 void runAll(const char* name) {
     currentEngine = name;
@@ -691,6 +853,7 @@ void runAll(const char* name) {
     test_unfilled_remainder_rests_at_limit_price<Engine>();
     test_depth_aggregates_levels_best_first<Engine>();
     test_ask_levels_truncate_to_depth<Engine>();
+    test_bid_levels_truncate_to_depth<Engine>();
     test_cancel_order<Engine>();
     test_cancel_keeps_rest_of_queue_in_order<Engine>();
     test_cancel_and_reduce_unusual_ids<Engine>();
@@ -721,6 +884,12 @@ void runAll(const char* name) {
     test_huge_depth_request_is_safe<Engine>();
     test_l3_queue_order_survives_fill_reduce_cancel_and_reuse<Engine>();
     test_l3_orders_best_price_first_on_both_sides<Engine>();
+    test_level_total_overflow_is_rejected<Engine>();
+    test_level_total_exactly_max_is_accepted<Engine>();
+    test_fok_for_a_full_level_fills_completely<Engine>();
+    test_non_resting_orders_are_never_overflow_rejected<Engine>();
+    test_overflow_rule_ignores_the_opposite_side<Engine>();
+    for (Side s : {Side::Buy, Side::Sell}) test_overflow_rule_applies_to_good_for_day<Engine>(s);
 }
 
 // ---- FastOrderBook-only behaviour ----------------------------------------
@@ -821,6 +990,224 @@ void test_fast_ladder_edges_and_word_boundaries() {
     CHECK(invariantsHold(book));
 }
 
+// ---- BF1: the shared price domain --------------------------------------------
+
+void test_fast_constructor_validation() {
+    struct Case {
+        Price lo, hi;
+        size_t expectedOrders;
+    };
+    constexpr Price kI64Min = std::numeric_limits<Price>::min();
+    constexpr Price kI64Max = std::numeric_limits<Price>::max();
+    const Case cases[] = {
+        {kI64Min, 0, 16},
+        {-1, kI64Max, 16},
+        {kI64Min, kI64Max, 16},
+        {kI64Min, kI64Min + 100, 16}, // minPrice == kNoPrice
+        {5, 5, 16},
+        {6, 5, 16},
+        {0, static_cast<Price>(FastOrderBook::kMaxLevels) + 1, 16},
+        {0, 10, static_cast<size_t>(std::numeric_limits<int32_t>::max()) + 1},
+        {kMinValidPrice - 1, kMinValidPrice + 10, 16},
+        {kMaxValidPrice - 10, kMaxValidPrice + 2, 16},
+    };
+    for (const Case& c : cases) {
+        const bool threw = throwsInvalidArgument([&] { (void)FastOrderBook("C", c.lo, c.hi, c.expectedOrders, 16); });
+        CHECK(threw);
+        if (!threw) std::cerr << "  ladder [" << c.lo << ", " << c.hi << ") expectedOrders " << c.expectedOrders << "\n";
+    }
+}
+
+void test_fast_ladders_at_the_domain_edges() {
+    FastOrderBook low("L", kMinValidPrice, kMinValidPrice + 100, 16, 100);
+    (void)low.addLimitOrder(1, Side::Buy, kMinValidPrice, 5);
+    CHECK(low.bestBid() == kMinValidPrice);
+    CHECK(low.publishedBestBid() != FastOrderBook::kNoPrice);
+    CHECK(low.publishedTouch().bid == kMinValidPrice && low.publishedTouch().ask == FastOrderBook::kNoPrice);
+    (void)low.addLimitOrder(2, Side::Sell, kMinValidPrice + 99, 5);
+    CHECK(low.spread() == 99);
+    auto lowTrades = toVec(low.addLimitOrder(3, Side::Sell, kMinValidPrice, 2));
+    CHECK(lowTrades.size() == 1 && lowTrades[0].price == kMinValidPrice && lowTrades[0].restingOrderId == 1);
+    CHECK(throwsOutOfRange([&] { (void)low.addLimitOrder(4, Side::Buy, kMinValidPrice - 1, 1); }));
+    CHECK(throwsOutOfRange([&] { (void)low.addLimitOrder(4, Side::Buy, std::numeric_limits<Price>::min(), 1); }));
+    CHECK(invariantsHold(low));
+
+    FastOrderBook high("H", kMaxValidPrice - 99, kMaxValidPrice + 1, 16, 100);
+    (void)high.addLimitOrder(1, Side::Sell, kMaxValidPrice, 5);
+    (void)high.addLimitOrder(2, Side::Buy, kMaxValidPrice - 99, 5);
+    CHECK(high.bestAsk() == kMaxValidPrice && high.spread() == 99);
+    CHECK((high.publishedTouch() == FastOrderBook::Touch{kMaxValidPrice - 99, kMaxValidPrice}));
+    auto highTrades = toVec(high.addLimitOrder(3, Side::Buy, kMaxValidPrice, 2));
+    CHECK(highTrades.size() == 1 && highTrades[0].price == kMaxValidPrice && highTrades[0].restingOrderId == 1);
+    CHECK(throwsOutOfRange([&] { (void)high.addLimitOrder(4, Side::Sell, kMaxValidPrice + 1, 1); }));
+    CHECK(throwsOutOfRange([&] { (void)high.addLimitOrder(4, Side::Sell, std::numeric_limits<Price>::max(), 1); }));
+    CHECK(invariantsHold(high));
+}
+
+// ---- BF3: exact best index ----------------------------------------------------
+
+// The only two levels of a side are the two ends of the ladder: emptying the
+// best one must find the other, and emptying that one empties the side.
+void test_fast_best_moves_across_the_whole_ladder() {
+    FastOrderBook book("T", -500, 500, 16, 100); // indices 0..999
+    const Price first = -500, last = 499;
+    (void)book.addLimitOrder(1, Side::Buy, first, 1);
+    (void)book.addLimitOrder(2, Side::Buy, last - 1, 1);
+    CHECK(book.bestBid() == last - 1);
+    CHECK(book.cancelOrder(2));
+    CHECK(book.bestBid() == first && book.publishedTouch().bid == first && invariantsHold(book));
+    CHECK(book.cancelOrder(1));
+    CHECK(!book.bestBid().has_value() && book.publishedTouch().bid == FastOrderBook::kNoPrice);
+    CHECK(book.bidLevels(std::numeric_limits<size_t>::max()).empty() && invariantsHold(book));
+
+    (void)book.addLimitOrder(3, Side::Sell, last, 1);
+    (void)book.addLimitOrder(4, Side::Sell, first, 1);
+    CHECK(book.bestAsk() == first);
+    CHECK(book.cancelOrder(4));
+    CHECK(book.bestAsk() == last && book.publishedTouch().ask == last && invariantsHold(book));
+    CHECK(book.cancelOrder(3));
+    CHECK(!book.bestAsk().has_value() && book.publishedTouch().ask == FastOrderBook::kNoPrice);
+    CHECK(invariantsHold(book));
+
+    // The same through matching: a market order empties the best level.
+    (void)book.addLimitOrder(5, Side::Buy, last, 1);
+    (void)book.addLimitOrder(6, Side::Buy, first, 1);
+    auto t = toVec(book.addMarketOrder(7, Side::Sell, 1));
+    CHECK(t.size() == 1 && t[0].restingOrderId == 5);
+    CHECK(book.bestBid() == first && book.bidLevels(5).size() == 1 && invariantsHold(book));
+}
+
+// ---- BF5: pool growth from a tiny reservation -----------------------------------
+
+void test_fast_pool_growth() {
+    FastOrderBook book("P", 0, 20000, /*expectedOrders=*/1, /*maxOrderId=*/20001);
+    bool ok = true;
+    auto checkEvery = [&](int i) {
+        if (i % 1000 == 0 && !invariantsHold(book)) ok = false;
+    };
+    for (int i = 1; i <= 10000; ++i) {
+        (void)book.addLimitOrder(static_cast<OrderId>(i), Side::Buy, i % 5000, 1);
+        checkEvery(i);
+    }
+    CHECK(book.orderCount() == 10000);
+    for (int i = 1; i <= 10000; i += 2) {
+        if (!book.cancelOrder(static_cast<OrderId>(i))) ok = false;
+        checkEvery(i + 1);
+    }
+    CHECK(book.orderCount() == 5000);
+    for (int i = 1; i <= 10000; i += 2) { // reuse the canceled ids, on the other side
+        (void)book.addLimitOrder(static_cast<OrderId>(i), Side::Sell, 10000 + i % 5000, 1);
+        checkEvery(i + 1);
+    }
+    CHECK(book.orderCount() == 10000 && invariantsHold(book));
+    auto sells = toVec(book.addMarketOrder(20000, Side::Sell, 1'000'000));
+    CHECK(sells.size() == 5000 && invariantsHold(book));
+    auto buys = toVec(book.addMarketOrder(20000, Side::Buy, 1'000'000));
+    CHECK(buys.size() == 5000 && book.orderCount() == 0 && invariantsHold(book));
+    CHECK(ok);
+}
+
+// ---- BF7: the published touch after every kind of call ---------------------------
+
+void test_fast_published_touch_after_every_kind_of_call() {
+    using Touch = FastOrderBook::Touch;
+    const Price none = FastOrderBook::kNoPrice;
+    FastOrderBook book("T", 0, 100000, 16, 100);
+    auto touchIs = [&](Price bid, Price ask) {
+        const Touch t = book.publishedTouch();
+        return t == Touch{bid, ask} && book.publishedBestBid() == bid && book.publishedBestAsk() == ask
+               && book.bestBid().value_or(none) == bid && book.bestAsk().value_or(none) == ask;
+    };
+    CHECK(touchIs(none, none));
+    (void)book.addLimitOrder(1, Side::Buy, 10000, 10);
+    (void)book.addLimitOrder(2, Side::Buy, 9900, 10);
+    (void)book.addLimitOrder(3, Side::Sell, 10100, 10);
+    (void)book.addLimitOrder(4, Side::Sell, 10200, 10);
+    CHECK(touchIs(10000, 10100));
+    (void)book.addMarketOrder(5, Side::Buy, 10); // takes ask 3
+    CHECK(touchIs(10000, 10200));
+    (void)book.addLimitOrder(6, Side::Sell, 9950, 15, TimeInForce::FillAndKill); // takes bid 1, stops at 9900
+    CHECK(touchIs(9900, 10200));
+    (void)book.addLimitOrder(7, Side::Buy, 10200, 1000, TimeInForce::FillOrKill); // killed
+    CHECK(touchIs(9900, 10200));
+    CHECK(book.reduceOrder(4, 5));
+    CHECK(touchIs(9900, 10200));
+    (void)book.addLimitOrder(8, Side::Sell, 10150, 1, TimeInForce::GoodForDay);
+    CHECK(touchIs(9900, 10150));
+    CHECK(book.advanceToNextDay() == 1);
+    CHECK(touchIs(9900, 10200));
+    (void)book.addMarketOrder(9, Side::Sell, 1000); // sweeps the bids
+    CHECK(touchIs(none, 10200));
+    CHECK(invariantsHold(book));
+}
+
+// ---- reference-engine-only behaviour ------------------------------------------
+
+// BF1: OrderBook rejects prices outside [kMinValidPrice, kMaxValidPrice]
+// first, with the same exception type FastOrderBook uses for its ladder.
+void test_reference_price_domain() {
+    OrderBook book("D");
+    (void)book.addLimitOrder(1, Side::Buy, 100, 5);
+    for (Price p : {kMaxValidPrice + 1, kMinValidPrice - 1, std::numeric_limits<Price>::min(),
+                    std::numeric_limits<Price>::max()}) {
+        CHECK(throwsOutOfRange([&] { (void)book.addLimitOrder(2, Side::Sell, p, 5); }));
+        CHECK(throwsOutOfRange([&] { (void)book.addLimitOrder(1, Side::Sell, p, 0); })); // price is checked first
+    }
+    CHECK(book.orderCount() == 1 && invariantsHold(book));
+
+    // A rejected call consumes no sequence number.
+    OrderBook a("A"), b("B");
+    (void)a.addLimitOrder(1, Side::Sell, 100, 5);
+    (void)b.addLimitOrder(1, Side::Sell, 100, 5);
+    CHECK(throwsOutOfRange([&] { (void)a.addLimitOrder(2, Side::Buy, kMaxValidPrice + 1, 5); }));
+    auto ta = a.addLimitOrder(3, Side::Buy, 100, 5);
+    auto tb = b.addLimitOrder(3, Side::Buy, 100, 5);
+    CHECK(ta.size() == 1 && tb.size() == 1 && ta[0].sequence == tb[0].sequence);
+
+    // Both domain edges are accepted, and the widest possible spread is exact.
+    OrderBook e("E");
+    (void)e.addLimitOrder(1, Side::Buy, kMinValidPrice, 1);
+    (void)e.addLimitOrder(2, Side::Sell, kMaxValidPrice, 1);
+    CHECK(e.spread() == 2 * kMaxValidPrice);
+    CHECK(invariantsHold(e));
+}
+
+// BF2: a moved-to OrderBook is fully usable (its location iterators still
+// point into its own lists).
+void fillForMove(OrderBook& a) {
+    (void)a.addLimitOrder(1, Side::Buy, 100, 10);
+    (void)a.addLimitOrder(2, Side::Buy, 100, 20);
+    (void)a.addLimitOrder(3, Side::Sell, 105, 5, TimeInForce::GoodForDay);
+}
+
+void exerciseMovedBook(OrderBook& b) {
+    CHECK(b.reduceOrder(1, 3));
+    CHECK(b.cancelOrder(2));
+    auto trades = b.addLimitOrder(4, Side::Sell, 100, 2);
+    CHECK(trades.size() == 1 && trades[0].restingOrderId == 1 && trades[0].quantity == 2);
+    CHECK(b.advanceToNextDay() == 1);
+    CHECK(invariantsHold(b));
+    auto orders = l3(b);
+    CHECK(orders.size() == 1 && orders[0].id == 1 && orders[0].quantity == 1 && orders[0].price == 100);
+    CHECK(b.orderCount() == 1 && !b.bestAsk().has_value());
+}
+
+void test_reference_move() {
+    OrderBook a("A");
+    fillForMove(a);
+    OrderBook b(std::move(a));
+    exerciseMovedBook(b);
+
+    OrderBook src("SRC");
+    fillForMove(src);
+    OrderBook dst("DST");
+    (void)dst.addLimitOrder(7, Side::Buy, 90, 1);
+    (void)dst.addLimitOrder(8, Side::Sell, 120, 1);
+    dst = std::move(src);
+    CHECK(dst.symbol() == "SRC" && !dst.findOrder(7).has_value());
+    exerciseMovedBook(dst);
+}
+
 } // namespace
 
 // ---- invariant checker: corrupt private state, expect the right complaint ----
@@ -837,32 +1224,36 @@ struct InvariantTestAccess {
     static auto& bidBits(FastOrderBook& b) { return b.bidOccupied_; }
     static auto& askBits(FastOrderBook& b) { return b.askOccupied_; }
     static auto& pool(FastOrderBook& b) { return b.pool_; }
-    static auto& freeList(FastOrderBook& b) { return b.freeList_; }
+    static int32_t& freeHead(FastOrderBook& b) { return b.freeHead_; }
     static auto& idToSlot(FastOrderBook& b) { return b.idToSlot_; }
     static size_t& activeOrders(FastOrderBook& b) { return b.activeOrders_; }
     static auto& goodForDay(FastOrderBook& b) { return b.goodForDayOrders_; }
-    static auto& bidHint(FastOrderBook& b) { return b.bidHint_; }
+    static size_t& bestBidIdx(FastOrderBook& b) { return b.bestBidIdx_; }
+    static size_t& bestAskIdx(FastOrderBook& b) { return b.bestAskIdx_; }
+    static size_t& bidLevelCount(FastOrderBook& b) { return b.bidLevelCount_; }
     static size_t index(const FastOrderBook& b, Price p) { return b.index(p); }
     static void publish(FastOrderBook& b, Price bid, Price ask) {
         b.published_.bid.store(bid);
         b.published_.ask.store(ask);
     }
+    static void publishSequence(FastOrderBook& b, uint64_t seq) { b.published_.seq.store(seq); }
 
     // Puts an order into the book without matching, keeping every structure
     // consistent -- so the only thing wrong afterwards is what the order
     // itself implies (e.g. a crossed book).
     static void forceRest(OrderBook& b, const Order& o) {
-        auto& queue = o.side == Side::Buy ? b.bids_[o.price] : b.asks_[o.price];
-        queue.push_back(o);
+        auto& level = o.side == Side::Buy ? b.bids_[o.price] : b.asks_[o.price];
+        level.orders.push_back(o);
+        level.total += o.quantity;
         auto& loc = b.orderLocations_[o.id];
         loc.side = o.side;
         loc.price = o.price;
-        loc.it = std::prev(queue.end());
+        loc.it = std::prev(level.orders.end());
     }
     static void forceRest(FastOrderBook& b, const Order& o) {
+        b.reserveForSubmission(true, false);
         const int32_t slot = b.allocNode(o);
-        if (o.side == Side::Buy) b.pushBack(b.index(o.price), slot, b.bidOccupied_, true);
-        else b.pushBack(b.index(o.price), slot, b.askOccupied_, false);
+        b.pushBack(b.index(o.price), slot, o.side == Side::Buy);
         b.idToSlot_[o.id] = slot;
         b.activeOrders_ += 1;
         b.publishTouch();
@@ -914,15 +1305,15 @@ void test_reference_invariants() {
         CHECK_VIOLATION(b, "R1:");
     });
     withRefBook([](OrderBook& b) {
-        Access::bids(b).begin()->second.front().quantity = 0;
+        Access::bids(b).begin()->second.orders.front().quantity = 0;
         CHECK_VIOLATION(b, "R2:");
     });
     withRefBook([](OrderBook& b) {
-        Access::asks(b).begin()->second.front().side = Side::Buy;
+        Access::asks(b).begin()->second.orders.front().side = Side::Buy;
         CHECK_VIOLATION(b, "R2:");
     });
     withRefBook([](OrderBook& b) {
-        auto& queue = Access::bids(b).begin()->second; // ids 1, 2 at 100
+        auto& queue = Access::bids(b).begin()->second.orders; // ids 1, 2 at 100
         queue.front().sequence = queue.back().sequence + 1;
         CHECK_VIOLATION(b, "R3:");
     });
@@ -945,6 +1336,14 @@ void test_reference_invariants() {
     withRefBook([](OrderBook& b) {
         Access::goodForDay(b).clear();
         CHECK_VIOLATION(b, "R7:");
+    });
+    withRefBook([](OrderBook& b) {
+        Access::bids(b).begin()->second.total += 1; // a skewed cached level total
+        CHECK_VIOLATION(b, "R8:");
+    });
+    withRefBook([](OrderBook& b) {
+        Access::asks(b).begin()->second.total = 0;
+        CHECK_VIOLATION(b, "R8:");
     });
 }
 
@@ -1010,7 +1409,7 @@ void test_fast_invariants() {
         CHECK_VIOLATION(b, "F4:");
     });
     withFastBook([](FastOrderBook& b) {
-        Access::idToSlot(b)[50] = Access::freeList(b).back(); // id points at a dead slot
+        Access::idToSlot(b)[50] = Access::freeHead(b); // id points at a dead slot
         CHECK_VIOLATION(b, "F4:");
     });
     withFastBook([](FastOrderBook& b) {
@@ -1018,20 +1417,46 @@ void test_fast_invariants() {
         CHECK_VIOLATION(b, "F5: pool leak");
     });
     withFastBook([](FastOrderBook& b) {
-        Access::freeList(b).push_back(Access::idToSlot(b)[1]);
+        auto& pool = Access::pool(b);
+        pool[static_cast<size_t>(Access::freeHead(b))].next = Access::idToSlot(b)[1];
         CHECK_VIOLATION(b, "F5: free list holds live slot");
     });
     withFastBook([](FastOrderBook& b) {
-        Access::freeList(b).push_back(Access::freeList(b).back());
+        Access::freeHead(b) = Access::idToSlot(b)[2];
+        CHECK_VIOLATION(b, "F5: free list holds live slot");
+    });
+    withFastBook([](FastOrderBook& b) {
+        auto& pool = Access::pool(b);
+        pool[static_cast<size_t>(Access::freeHead(b))].next = Access::freeHead(b); // a cycle
         CHECK_VIOLATION(b, "F5:");
     });
+    withFastBook([](FastOrderBook& b) {
+        Access::pool(b)[static_cast<size_t>(Access::freeHead(b))].levelIndex = 3;
+        CHECK_VIOLATION(b, "F5: free slot");
+    });
+    withFastBook([](FastOrderBook& b) {
+        Access::freeHead(b) = -1; // the free slot leaks
+        CHECK_VIOLATION(b, "F5: pool leak");
+    });
     withFastBook([&](FastOrderBook& b) {
-        Access::bidHint(b) = idx(b, -5); // below the real best bid at 0
-        CHECK_VIOLATION(b, "F6:");
+        Access::bestBidIdx(b) = idx(b, -5); // below the real best bid at 0
+        CHECK_VIOLATION(b, "F6: bid");
+    });
+    withFastBook([&](FastOrderBook& b) {
+        Access::bestAskIdx(b) = static_cast<size_t>(-1); // "empty", but asks rest
+        CHECK_VIOLATION(b, "F6: ask");
+    });
+    withFastBook([](FastOrderBook& b) {
+        Access::bidLevelCount(b) += 1;
+        CHECK_VIOLATION(b, "F6: bid");
     });
     withFastBook([](FastOrderBook& b) {
         Access::publish(b, 1, 10); // best bid is 0
         CHECK_VIOLATION(b, "F7:");
+    });
+    withFastBook([](FastOrderBook& b) {
+        Access::publishSequence(b, 7); // left mid-update
+        CHECK_VIOLATION(b, "F7: published touch left mid-update");
     });
     withFastBook([](FastOrderBook& b) {
         Access::forceRest(b, Order{9, Side::Sell, OrderType::Limit, TimeInForce::GoodTillCancel, -1, 1, 1000});
@@ -1060,6 +1485,15 @@ int main() {
     test_fast_rejects_empty_price_range();
     test_fast_nonzero_min_price_matching();
     test_fast_ladder_edges_and_word_boundaries();
+    test_fast_constructor_validation();
+    test_fast_ladders_at_the_domain_edges();
+    test_fast_best_moves_across_the_whole_ladder();
+    test_fast_pool_growth();
+    test_fast_published_touch_after_every_kind_of_call();
+
+    currentEngine = "OrderBook";
+    test_reference_price_domain();
+    test_reference_move();
 
     test_reference_invariants();
     test_fast_invariants();

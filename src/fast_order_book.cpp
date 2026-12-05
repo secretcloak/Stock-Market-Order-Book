@@ -1,17 +1,38 @@
 #include "orderbook/fast_order_book.h"
 
 #include <algorithm>
-#include <bit>       // std::countr_zero, std::countl_zero
+#include <bit>       // std::countr_zero, std::countl_zero, std::popcount
+#include <new>       // std::bad_alloc
 #include <stdexcept>
 #include <string>
 #include <utility>   // std::move, std::pair
 
 // With ORDERBOOK_CHECK_INVARIANTS defined, every mutating public method
-// re-verifies the whole book before it returns (debug/fuzz builds only).
+// re-verifies the whole book before it returns (debug/fuzz builds only). A
+// std::bad_alloc inside the check itself only means the check could not run,
+// so it is swallowed rather than changing the operation's outcome; a
+// violation (std::logic_error) propagates -- and terminates the program when
+// it happens inside one of the noexcept methods.
 #ifdef ORDERBOOK_CHECK_INVARIANTS
-#define ORDERBOOK_VERIFY_INVARIANTS() checkInvariants(false)
+#define ORDERBOOK_VERIFY_INVARIANTS()                    \
+    do {                                                 \
+        try {                                            \
+            checkInvariants(false);                      \
+        } catch (const std::bad_alloc&) {                \
+        }                                                \
+    } while (0)
 #else
 #define ORDERBOOK_VERIFY_INVARIANTS() ((void)0)
+#endif
+
+// Keeps rarely taken slow paths out of the matching loop, so the hot callers
+// stay small enough to be inlined.
+#if defined(_MSC_VER)
+#define ORDERBOOK_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define ORDERBOOK_NOINLINE __attribute__((noinline))
+#else
+#define ORDERBOOK_NOINLINE
 #endif
 
 namespace orderbook {
@@ -23,19 +44,31 @@ FastOrderBook::FastOrderBook(std::string symbol, Price minPrice, Price maxPrice,
                               size_t expectedOrders, size_t maxOrderId)
     : minPrice_(minPrice)
     , maxPrice_(maxPrice)
-    , numLevels_(maxPrice > minPrice ? static_cast<size_t>(maxPrice - minPrice) : 0)
+    , numLevels_(0)
     , symbol_(std::move(symbol))
 {
+    // Every check runs before anything is allocated, and none of them can
+    // overflow: the width is computed in unsigned arithmetic.
     if (maxPrice <= minPrice) {
         throw std::invalid_argument("FastOrderBook: maxPrice must exceed minPrice");
     }
+    if (minPrice < kMinValidPrice || maxPrice > kMaxValidPrice + 1) {
+        throw std::invalid_argument("FastOrderBook: price range outside supported domain");
+    }
+    const uint64_t width = static_cast<uint64_t>(maxPrice) - static_cast<uint64_t>(minPrice);
+    if (width > kMaxLevels) {
+        throw std::invalid_argument("FastOrderBook: price range too wide (more than INT32_MAX levels)");
+    }
+    if (expectedOrders > kMaxPoolSlots) {
+        throw std::invalid_argument("FastOrderBook: expectedOrders exceeds the pool limit (INT32_MAX)");
+    }
+    numLevels_ = static_cast<size_t>(width);
 
     levels_.resize(numLevels_);
     bidOccupied_.assign((numLevels_ + 63) / 64, 0);
     askOccupied_.assign((numLevels_ + 63) / 64, 0);
 
     pool_.reserve(expectedOrders);
-    freeList_.reserve(expectedOrders / 4);
     idToSlot_.assign(maxOrderId, -1);
 
     tradeScratch_.reserve(16);
@@ -101,57 +134,34 @@ std::optional<size_t> FastOrderBook::highestSetBitFrom(const std::vector<uint64_
     return std::nullopt;
 }
 
-std::optional<size_t> FastOrderBook::bestBidIndex() const {
-    if (!bidHint_) {
-        bidHint_ = highestSetBitFrom(bidOccupied_, numLevels_ - 1);
-        return bidHint_;
-    }
-    if (testBit(bidOccupied_, *bidHint_)) return bidHint_;
-
-    // Stale hint: that level just emptied. Nothing can appear ABOVE a valid
-    // hint without eagerly updating it first (see pushBack), so the new
-    // best -- if any -- is strictly below the old one, and in practice
-    // almost always the very next occupied level. Scan from there, not
-    // from the far edge of the whole configured range.
-    bidHint_ = (*bidHint_ == 0) ? std::nullopt : highestSetBitFrom(bidOccupied_, *bidHint_ - 1);
-    return bidHint_;
-}
-
-std::optional<size_t> FastOrderBook::bestAskIndex() const {
-    if (!askHint_) {
-        askHint_ = lowestSetBitFrom(askOccupied_, 0);
-        return askHint_;
-    }
-    if (testBit(askOccupied_, *askHint_)) return askHint_;
-
-    // Symmetric to bestBidIndex: scan upward from just past the stale hint.
-    askHint_ = (*askHint_ + 1 >= numLevels_) ? std::nullopt : lowestSetBitFrom(askOccupied_, *askHint_ + 1);
-    return askHint_;
-}
-
 // ---- pool / intrusive list --------------------------------------------
 
 int32_t FastOrderBook::allocNode(const Order& o) {
     int32_t slot;
-    if (!freeList_.empty()) {
-        slot = freeList_.back();
-        freeList_.pop_back();
+    if (freeHead_ != -1) {
+        slot = freeHead_;
+        freeHead_ = pool_[static_cast<size_t>(slot)].next;
     } else {
+        // reserveForSubmission made room, so this push_back never reallocates.
         slot = static_cast<int32_t>(pool_.size());
         pool_.push_back(Node{});
     }
-    pool_[static_cast<size_t>(slot)].order = o;
-    pool_[static_cast<size_t>(slot)].prev = -1;
-    pool_[static_cast<size_t>(slot)].next = -1;
-    pool_[static_cast<size_t>(slot)].levelIndex = -1;
+    Node& node = pool_[static_cast<size_t>(slot)];
+    node.order = o;
+    node.prev = -1;
+    node.next = -1;
+    node.levelIndex = -1;
     return slot;
 }
 
-void FastOrderBook::freeNode(int32_t slot) {
-    freeList_.push_back(slot);
+void FastOrderBook::freeNode(int32_t slot) noexcept {
+    Node& node = pool_[static_cast<size_t>(slot)];
+    node.next = freeHead_;
+    node.levelIndex = -1;
+    freeHead_ = slot;
 }
 
-void FastOrderBook::pushBack(size_t levelIdx, int32_t slot, std::vector<uint64_t>& occupied, bool isBid) {
+void FastOrderBook::pushBack(size_t levelIdx, int32_t slot, bool isBid) noexcept {
     PriceLevel& lvl = levels_[levelIdx];
     Node& node = pool_[static_cast<size_t>(slot)];
 
@@ -161,7 +171,14 @@ void FastOrderBook::pushBack(size_t levelIdx, int32_t slot, std::vector<uint64_t
 
     if (lvl.tail == -1) {
         lvl.head = slot;
-        setBit(occupied, levelIdx);
+        // The level goes from empty to occupied.
+        if (isBid) {
+            setBit(bidOccupied_, levelIdx);
+            ++bidLevelCount_;
+        } else {
+            setBit(askOccupied_, levelIdx);
+            ++askLevelCount_;
+        }
     } else {
         pool_[static_cast<size_t>(lvl.tail)].next = slot;
     }
@@ -170,20 +187,22 @@ void FastOrderBook::pushBack(size_t levelIdx, int32_t slot, std::vector<uint64_t
     lvl.totalQty += node.order.quantity;
 
     if (isBid) {
-        if (!bidHint_ || levelIdx > *bidHint_) bidHint_ = levelIdx;
+        if (bestBidIdx_ == kNoIndex || levelIdx > bestBidIdx_) bestBidIdx_ = levelIdx;
     } else {
-        if (!askHint_ || levelIdx < *askHint_) askHint_ = levelIdx;
+        if (bestAskIdx_ == kNoIndex || levelIdx < bestAskIdx_) bestAskIdx_ = levelIdx;
     }
 }
 
-// Pure pointer surgery + orderCount bookkeeping + bit-clear-when-empty.
+// Pure pointer surgery + orderCount bookkeeping + bit-clear-when-empty, which
+// also keeps the exact best index and the level count of that side in step.
 // Deliberately does NOT touch totalQty: the matching loop and cancelOrder
 // need that adjusted at different times relative to this call (mid-fill vs.
 // all-at-once), so each caller adjusts it explicitly instead of this
-// function guessing which context it's in.
-void FastOrderBook::unlinkNode(int32_t slot, std::vector<uint64_t>& occupied) {
+// function guessing which context it's in. Runs once per fill, so it is kept
+// small (inlinable); the level-emptied bookkeeping lives out of line.
+inline void FastOrderBook::unlinkNode(int32_t slot, bool isBid) noexcept {
     Node& node = pool_[static_cast<size_t>(slot)];
-    size_t levelIdx = static_cast<size_t>(node.levelIndex);
+    const size_t levelIdx = static_cast<size_t>(node.levelIndex);
     PriceLevel& lvl = levels_[levelIdx];
 
     if (node.prev != -1) pool_[static_cast<size_t>(node.prev)].next = node.next;
@@ -194,8 +213,24 @@ void FastOrderBook::unlinkNode(int32_t slot, std::vector<uint64_t>& occupied) {
 
     lvl.orderCount -= 1;
     if (lvl.orderCount == 0) {
-        clearBit(occupied, levelIdx);
         lvl.head = lvl.tail = -1;
+        levelEmptied(levelIdx, isBid);
+    }
+}
+
+// A level just emptied. An empty side needs no scan at all; otherwise, if
+// this was the best level, the next one is the nearest set bit on the worse
+// side. It exists because count > 0 and this level was the extreme one, so
+// the dereference is safe and idx - 1 cannot wrap.
+ORDERBOOK_NOINLINE void FastOrderBook::levelEmptied(size_t levelIdx, bool isBid) noexcept {
+    if (isBid) {
+        clearBit(bidOccupied_, levelIdx);
+        if (--bidLevelCount_ == 0) bestBidIdx_ = kNoIndex;
+        else if (levelIdx == bestBidIdx_) bestBidIdx_ = *highestSetBitFrom(bidOccupied_, levelIdx - 1);
+    } else {
+        clearBit(askOccupied_, levelIdx);
+        if (--askLevelCount_ == 0) bestAskIdx_ = kNoIndex;
+        else if (levelIdx == bestAskIdx_) bestAskIdx_ = *lowestSetBitFrom(askOccupied_, levelIdx + 1);
     }
 }
 
@@ -223,7 +258,7 @@ void FastOrderBook::matchBuy(Order& incoming) {
 
             if (resting.order.quantity == 0) {
                 idToSlot_[resting.order.id] = -1;
-                unlinkNode(frontSlot, askOccupied_);
+                unlinkNode(frontSlot, false);
                 freeNode(frontSlot);
                 activeOrders_ -= 1;
             }
@@ -253,7 +288,7 @@ void FastOrderBook::matchSell(Order& incoming) {
 
             if (resting.order.quantity == 0) {
                 idToSlot_[resting.order.id] = -1;
-                unlinkNode(frontSlot, bidOccupied_);
+                unlinkNode(frontSlot, true);
                 freeNode(frontSlot);
                 activeOrders_ -= 1;
             }
@@ -261,13 +296,25 @@ void FastOrderBook::matchSell(Order& incoming) {
     }
 }
 
-void FastOrderBook::publishTouch() {
-    auto bidIdx = bestBidIndex();
-    auto askIdx = bestAskIndex();
-    Price bid = bidIdx ? minPrice_ + static_cast<Price>(*bidIdx) : kNoPrice;
-    Price ask = askIdx ? minPrice_ + static_cast<Price>(*askIdx) : kNoPrice;
-    published_.bid.store(bid, std::memory_order_release);
-    published_.ask.store(ask, std::memory_order_release);
+// Seqlock writer: seq goes odd, both prices are stored, seq goes even again.
+// The release fence orders the odd seq before the price stores, and the final
+// release store orders the price stores before the even seq, which is what
+// publishedTouch()'s acquire load / acquire fence pair relies on. Skipped
+// entirely when the touch did not change (e.g. a cancel deep in the book).
+void FastOrderBook::publishTouch() noexcept {
+    const Price bid = bestBidIdx_ == kNoIndex ? kNoPrice : minPrice_ + static_cast<Price>(bestBidIdx_);
+    const Price ask = bestAskIdx_ == kNoIndex ? kNoPrice : minPrice_ + static_cast<Price>(bestAskIdx_);
+    if (bid == lastPubBid_ && ask == lastPubAsk_) return;
+
+    const uint64_t s = published_.seq.load(std::memory_order_relaxed);
+    published_.seq.store(s + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    published_.bid.store(bid, std::memory_order_relaxed);
+    published_.ask.store(ask, std::memory_order_relaxed);
+    published_.seq.store(s + 2, std::memory_order_release);
+
+    lastPubBid_ = bid;
+    lastPubAsk_ = ask;
 }
 
 // Same idea as OrderBook::canFullyFill, but reads lvl.totalQty directly --
@@ -313,6 +360,27 @@ void FastOrderBook::validateNewOrder(OrderId id, Quantity quantity, const char* 
     }
 }
 
+// reserveForSubmission's slow path (see the header): each buffer is checked
+// again and grown only if it needs to be.
+ORDERBOOK_NOINLINE void FastOrderBook::growForSubmission(bool mayRest, bool isGoodForDay) {
+    // (a) One call produces at most one trade per resting order.
+    if (tradeScratch_.capacity() < activeOrders_) {
+        tradeScratch_.reserve(std::max(activeOrders_, 2 * tradeScratch_.capacity()));
+    }
+    // (b) A slot for the remainder, if it may rest and none is free. Grow
+    //     geometrically: reserve(size + 1) would make growth quadratic.
+    if (mayRest && freeHead_ == -1 && pool_.size() == pool_.capacity()) {
+        if (pool_.size() >= kMaxPoolSlots) {
+            throw std::length_error("FastOrderBook: order pool exhausted");
+        }
+        pool_.reserve(std::min(kMaxPoolSlots, std::max<size_t>(16, 2 * pool_.capacity())));
+    }
+    // (c) A GoodForDay registry entry.
+    if (isGoodForDay && goodForDayOrders_.size() == goodForDayOrders_.capacity()) {
+        goodForDayOrders_.reserve(std::max<size_t>(16, 2 * goodForDayOrders_.capacity()));
+    }
+}
+
 std::span<const Trade> FastOrderBook::addLimitOrder(OrderId id, Side side, Price price, Quantity quantity,
                                                       TimeInForce tif) {
     if (price < minPrice_ || price >= maxPrice_) {
@@ -320,6 +388,20 @@ std::span<const Trade> FastOrderBook::addLimitOrder(OrderId id, Side side, Price
     }
     validateNewOrder(id, quantity, "FastOrderBook::addLimitOrder");
 
+    const bool mayRest = tif == TimeInForce::GoodTillCancel || tif == TimeInForce::GoodForDay;
+    const size_t levelIdx = index(price);
+    if (mayRest) {
+        // Only the SAME side counts: before matching, levels_[levelIdx] may
+        // hold the opposite side's orders, which matching would consume.
+        const bool ownOccupied = testBit(side == Side::Buy ? bidOccupied_ : askOccupied_, levelIdx);
+        const Quantity ownTotal = ownOccupied ? levels_[levelIdx].totalQty : 0;
+        if (ownTotal > std::numeric_limits<Quantity>::max() - quantity) {
+            throw std::overflow_error("FastOrderBook::addLimitOrder: resting quantity at this price would overflow");
+        }
+    }
+
+    reserveForSubmission(mayRest, tif == TimeInForce::GoodForDay);
+    // Nothing below can throw: every buffer it touches was grown above.
     tradeScratch_.clear();
 
     if (tif == TimeInForce::FillOrKill && !canFullyFill(side, price, quantity)) {
@@ -330,13 +412,9 @@ std::span<const Trade> FastOrderBook::addLimitOrder(OrderId id, Side side, Price
     Order order{id, side, OrderType::Limit, tif, price, quantity, ++nextSequence_};
     if (side == Side::Buy) matchBuy(order); else matchSell(order);
 
-    const bool shouldRest = (tif == TimeInForce::GoodTillCancel || tif == TimeInForce::GoodForDay)
-                             && (order.quantity > 0);
-    if (shouldRest) {
-        int32_t slot = allocNode(order);
-        size_t levelIdx = index(price);
-        if (side == Side::Buy) pushBack(levelIdx, slot, bidOccupied_, true);
-        else pushBack(levelIdx, slot, askOccupied_, false);
+    if (mayRest && order.quantity > 0) {
+        const int32_t slot = allocNode(order);
+        pushBack(levelIdx, slot, side == Side::Buy);
         idToSlot_[id] = slot;
         activeOrders_ += 1;
         if (tif == TimeInForce::GoodForDay) {
@@ -352,6 +430,7 @@ std::span<const Trade> FastOrderBook::addLimitOrder(OrderId id, Side side, Price
 std::span<const Trade> FastOrderBook::addMarketOrder(OrderId id, Side side, Quantity quantity) {
     validateNewOrder(id, quantity, "FastOrderBook::addMarketOrder");
 
+    reserveForSubmission(false, false);
     tradeScratch_.clear();
 
     Order order{id, side, OrderType::Market, TimeInForce::FillAndKill, 0, quantity, ++nextSequence_};
@@ -363,7 +442,7 @@ std::span<const Trade> FastOrderBook::addMarketOrder(OrderId id, Side side, Quan
     return tradeScratch_;
 }
 
-bool FastOrderBook::cancelOrder(OrderId id) {
+bool FastOrderBook::cancelOrder(OrderId id) noexcept {
     if (id >= idToSlot_.size()) {
         ORDERBOOK_VERIFY_INVARIANTS();
         return false;
@@ -376,13 +455,11 @@ bool FastOrderBook::cancelOrder(OrderId id) {
     }
 
     Node& node = pool_[static_cast<size_t>(slot)];
-    Side side = node.order.side;
-    size_t levelIdx = static_cast<size_t>(node.levelIndex);
+    const Side side = node.order.side;
+    const size_t levelIdx = static_cast<size_t>(node.levelIndex);
 
     levels_[levelIdx].totalQty -= node.order.quantity; // unlinkNode intentionally doesn't do this
-
-    if (side == Side::Buy) unlinkNode(slot, bidOccupied_);
-    else unlinkNode(slot, askOccupied_);
+    unlinkNode(slot, side == Side::Buy);
 
     idToSlot_[id] = -1;
     freeNode(slot);
@@ -393,7 +470,7 @@ bool FastOrderBook::cancelOrder(OrderId id) {
     return true;
 }
 
-bool FastOrderBook::reduceOrder(OrderId id, Quantity newQuantity) {
+bool FastOrderBook::reduceOrder(OrderId id, Quantity newQuantity) noexcept {
     if (id >= idToSlot_.size()) {
         ORDERBOOK_VERIFY_INVARIANTS();
         return false;
@@ -417,7 +494,7 @@ bool FastOrderBook::reduceOrder(OrderId id, Quantity newQuantity) {
     return true;
 }
 
-size_t FastOrderBook::advanceToNextDay() {
+size_t FastOrderBook::advanceToNextDay() noexcept {
     size_t pruned = 0;
     for (const GoodForDayEntry& entry : goodForDayOrders_) {
         // Skip entries whose order already filled/canceled, including the
@@ -456,25 +533,26 @@ std::optional<Price> FastOrderBook::spread() const {
 
 std::vector<BookLevel> FastOrderBook::bidLevels(size_t depth) const {
     std::vector<BookLevel> result;
-    result.reserve(std::min(depth, numLevels_)); // depth is caller-supplied; never trust it as an allocation size
-    auto idx = bestBidIndex();
-    while (idx && result.size() < depth) {
-        const PriceLevel& lvl = levels_[*idx];
-        result.push_back(BookLevel{minPrice_ + static_cast<Price>(*idx), lvl.totalQty, lvl.orderCount});
-        if (*idx == 0) break;
-        idx = highestSetBitFrom(bidOccupied_, *idx - 1);
+    const size_t n = std::min(depth, bidLevelCount_); // depth is caller-supplied; never trust it as an allocation size
+    result.reserve(n);
+    size_t idx = bestBidIdx_;
+    while (result.size() < n) {
+        const PriceLevel& lvl = levels_[idx];
+        result.push_back(BookLevel{minPrice_ + static_cast<Price>(idx), lvl.totalQty, lvl.orderCount});
+        if (result.size() < n) idx = nextLevel(idx, true);
     }
     return result;
 }
 
 std::vector<BookLevel> FastOrderBook::askLevels(size_t depth) const {
     std::vector<BookLevel> result;
-    result.reserve(std::min(depth, numLevels_)); // depth is caller-supplied; never trust it as an allocation size
-    auto idx = bestAskIndex();
-    while (idx && result.size() < depth) {
-        const PriceLevel& lvl = levels_[*idx];
-        result.push_back(BookLevel{minPrice_ + static_cast<Price>(*idx), lvl.totalQty, lvl.orderCount});
-        idx = lowestSetBitFrom(askOccupied_, *idx + 1);
+    const size_t n = std::min(depth, askLevelCount_);
+    result.reserve(n);
+    size_t idx = bestAskIdx_;
+    while (result.size() < n) {
+        const PriceLevel& lvl = levels_[idx];
+        result.push_back(BookLevel{minPrice_ + static_cast<Price>(idx), lvl.totalQty, lvl.orderCount});
+        if (result.size() < n) idx = nextLevel(idx, false);
     }
     return result;
 }
@@ -490,31 +568,23 @@ std::optional<Order> FastOrderBook::findOrder(OrderId id) const noexcept {
 
 std::vector<Order> FastOrderBook::orders(Side side, size_t maxOrders) const {
     std::vector<Order> result;
-    if (maxOrders == 0) return result;
-    auto visitLevel = [&](size_t idx) {
+    const bool isBid = side == Side::Buy;
+    size_t idx = isBid ? bestBidIdx_ : bestAskIdx_;
+    for (size_t remaining = isBid ? bidLevelCount_ : askLevelCount_; remaining > 0 && result.size() < maxOrders;
+         --remaining) {
         for (int32_t s = levels_[idx].head; s != -1 && result.size() < maxOrders;
              s = pool_[static_cast<size_t>(s)].next) {
             result.push_back(pool_[static_cast<size_t>(s)].order);
         }
-    };
-    if (side == Side::Buy) {
-        for (auto idx = bestBidIndex(); idx && result.size() < maxOrders;
-             idx = (*idx == 0) ? std::nullopt : highestSetBitFrom(bidOccupied_, *idx - 1)) {
-            visitLevel(*idx);
-        }
-    } else {
-        for (auto idx = bestAskIndex(); idx && result.size() < maxOrders; idx = lowestSetBitFrom(askOccupied_, *idx + 1)) {
-            visitLevel(*idx);
-        }
+        if (remaining > 1) idx = nextLevel(idx, isBid);
     }
     return result;
 }
 
 // ---- invariant checker ------------------------------------------------------
 //
-// Deliberately reads the raw bitmaps instead of calling bestBidIndex() /
-// bestAskIndex(): those refresh the mutable hints, which would repair a stale
-// hint before F6 got a chance to look at it.
+// Recomputes the best levels and level counts from the raw bitmaps instead of
+// trusting bestBidIdx_/bestAskIdx_, so F6 can compare the two.
 
 namespace {
 
@@ -646,21 +716,34 @@ void FastOrderBook::checkInvariants(bool fullLevelScan) const {
                          + " orders are reachable");
     }
 
-    // F5: the free list holds only dead, distinct slots, and nothing leaks.
-    for (int32_t s : freeList_) {
+    // F5: the intrusive free list (freeHead_ -> next -> ...) holds only dead,
+    // distinct slots, and nothing leaks. Marking each visited slot doubles as
+    // the cycle guard: a cycle revisits a slot.
+    size_t freeCount = 0;
+    for (int32_t s = freeHead_; s != -1; s = pool_[static_cast<size_t>(s)].next) {
         if (s < 0 || static_cast<size_t>(s) >= pool_.size()) invariantFailure("F5: free slot " + std::to_string(s) + " out of range");
         unsigned char& mark = visited[static_cast<size_t>(s)];
         if (mark == 1) invariantFailure("F5: free list holds live slot " + std::to_string(s));
-        if (mark == 2) invariantFailure("F5: free list holds slot " + std::to_string(s) + " twice");
+        if (mark == 2) invariantFailure("F5: free list holds slot " + std::to_string(s) + " twice (cycle)");
         mark = 2;
+        if (pool_[static_cast<size_t>(s)].levelIndex != -1) {
+            invariantFailure("F5: free slot " + std::to_string(s) + " still has levelIndex "
+                             + std::to_string(pool_[static_cast<size_t>(s)].levelIndex));
+        }
+        ++freeCount;
     }
-    if (freeList_.size() + activeOrders_ != pool_.size()) {
-        invariantFailure("F5: pool leak: " + std::to_string(freeList_.size()) + " free + " + std::to_string(activeOrders_)
+    if (freeCount + activeOrders_ != pool_.size()) {
+        invariantFailure("F5: pool leak: " + std::to_string(freeCount) + " free + " + std::to_string(activeOrders_)
                          + " live != pool size " + std::to_string(pool_.size()));
     }
 
-    // Exact best levels, straight from the bitmaps.
+    // Exact best levels and level counts, straight from the bitmaps.
     std::optional<size_t> bestBidIdx, bestAskIdx;
+    size_t bidLevelsSeen = 0, askLevelsSeen = 0;
+    for (size_t w = 0; w < words; ++w) {
+        bidLevelsSeen += static_cast<size_t>(std::popcount(bidOccupied_[w]));
+        askLevelsSeen += static_cast<size_t>(std::popcount(askOccupied_[w]));
+    }
     for (size_t w = words; w-- > 0;) {
         if (bidOccupied_[w] != 0) {
             bestBidIdx = w * 64 + static_cast<size_t>(63 - std::countl_zero(bidOccupied_[w]));
@@ -674,30 +757,31 @@ void FastOrderBook::checkInvariants(bool fullLevelScan) const {
         }
     }
 
-    // F6: a best-price hint may be stale (its level emptied), but nothing may
-    // be occupied on the better side of it -- bestBidIndex()/bestAskIndex()
-    // only ever search from the hint towards worse prices.
-    if (bidHint_) {
-        if (*bidHint_ >= numLevels_) invariantFailure("F6: bid hint " + std::to_string(*bidHint_) + " out of range");
-        if (bestBidIdx && *bestBidIdx > *bidHint_) {
-            invariantFailure("F6: bid occupied at level " + std::to_string(*bestBidIdx) + " above the bid hint "
-                             + std::to_string(*bidHint_));
-        }
+    // F6: the maintained best indices and level counts are exact.
+    auto indexName = [](size_t i) { return i == kNoIndex ? std::string("none") : std::to_string(i); };
+    if (bestBidIdx_ != bestBidIdx.value_or(kNoIndex) || bidLevelCount_ != bidLevelsSeen) {
+        invariantFailure("F6: bid best index " + indexName(bestBidIdx_) + " / level count " + std::to_string(bidLevelCount_)
+                         + " != bitmap " + indexName(bestBidIdx.value_or(kNoIndex)) + " / " + std::to_string(bidLevelsSeen));
     }
-    if (askHint_) {
-        if (*askHint_ >= numLevels_) invariantFailure("F6: ask hint " + std::to_string(*askHint_) + " out of range");
-        if (bestAskIdx && *bestAskIdx < *askHint_) {
-            invariantFailure("F6: ask occupied at level " + std::to_string(*bestAskIdx) + " below the ask hint "
-                             + std::to_string(*askHint_));
-        }
+    if (bestAskIdx_ != bestAskIdx.value_or(kNoIndex) || askLevelCount_ != askLevelsSeen) {
+        invariantFailure("F6: ask best index " + indexName(bestAskIdx_) + " / level count " + std::to_string(askLevelCount_)
+                         + " != bitmap " + indexName(bestAskIdx.value_or(kNoIndex)) + " / " + std::to_string(askLevelsSeen));
     }
 
-    // F7: the published touch mirrors the exact best prices.
+    // F7: the published touch (and the writer's copy of it) mirrors the
+    // exact best prices. The parity check comes first: publishedTouch() would
+    // spin forever on a sequence left odd.
+    if ((published_.seq.load(std::memory_order_relaxed) & 1) != 0) {
+        invariantFailure("F7: published touch left mid-update (odd sequence)");
+    }
     const Price bid = bestBidIdx ? minPrice_ + static_cast<Price>(*bestBidIdx) : kNoPrice;
     const Price ask = bestAskIdx ? minPrice_ + static_cast<Price>(*bestAskIdx) : kNoPrice;
-    if (publishedBestBid() != bid || publishedBestAsk() != ask) {
-        invariantFailure("F7: published touch " + std::to_string(publishedBestBid()) + "/" + std::to_string(publishedBestAsk())
-                         + " != best prices " + std::to_string(bid) + "/" + std::to_string(ask));
+    const Touch touch = publishedTouch();
+    if (touch.bid != bid || touch.ask != ask || publishedBestBid() != bid || publishedBestAsk() != ask
+        || lastPubBid_ != bid || lastPubAsk_ != ask) {
+        invariantFailure("F7: published touch " + std::to_string(touch.bid) + "/" + std::to_string(touch.ask)
+                         + " (writer copy " + std::to_string(lastPubBid_) + "/" + std::to_string(lastPubAsk_)
+                         + ") != best prices " + std::to_string(bid) + "/" + std::to_string(ask));
     }
 
     // F8: not crossed.
