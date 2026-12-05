@@ -29,9 +29,12 @@ interactive terminal front-end, and tests that check the two engines against eac
   and throws `std::logic_error` naming the first one broken. Define
   `ORDERBOOK_CHECK_INVARIANTS` when building the library (CMake option of the
   same name, or `make CHECK_INVARIANTS=1`) to run it after every mutating call.
-- **Validation:** a zero quantity, or an id that is still resting, throws
-  `std::invalid_argument` and leaves the book untouched. Once an order has filled
-  or been canceled, its id can be reused.
+- **Validation:** a price outside the supported domain throws `std::out_of_range`;
+  a zero quantity, or an id that is still resting, throws `std::invalid_argument`;
+  a resting order that would overflow its price level's total throws
+  `std::overflow_error` (see [Limits and guarantees](#limits-and-guarantees)).
+  Every rejection leaves the book untouched. Once an order has filled or been
+  canceled, its id can be reused.
 - Prices are integer ticks (for example cents), never floating point.
 
 ## The two engines
@@ -40,13 +43,45 @@ interactive terminal front-end, and tests that check the two engines against eac
 |---|---|---|
 | Price levels | `std::map` (bids high→low, asks low→high) | array ladder over a fixed `[minPrice, maxPrice)` range |
 | Orders at a level | `std::list` FIFO | intrusive list in a pre-allocated pool, no allocation in steady state |
-| Best bid/ask | `map::begin()` | cached hint, falling back to a bitmap scan |
-| Constraints | any price, any id | price must be within the ladder (`std::out_of_range` otherwise); ids must be `< maxOrderId` |
+| Best bid/ask | `map::begin()` | exact best index per side, kept up to date on every change (O(1) reads) |
+| Constraints | any price in `[kMinValidPrice, kMaxValidPrice]` (about +/-4.6e18 ticks), any id | price must be within the ladder (`std::out_of_range` otherwise); ids must be `< maxOrderId` |
 | Trades returned as | `std::vector<Trade>` | `std::span<const Trade>`, valid until the next call |
-| Extras | | lock-free `publishedBestBid()/publishedBestAsk()` that other threads can read |
+| Copy / move | move-only | neither copyable nor movable |
+| Extras | | lock-free `publishedTouch()` (a consistent bid/ask pair) and `publishedBestBid()/publishedBestAsk()` that other threads can read |
 
 Neither engine is thread-safe for mutation. Each book is meant to be owned by
 one matching thread.
+
+## Limits and guarantees
+
+- **Price domain:** both engines accept only prices in
+  `[kMinValidPrice, kMaxValidPrice]` = +/-(2^62-1) ticks, so `spread()` can never
+  overflow and `FastOrderBook::kNoPrice` (INT64_MIN) is never a real price.
+  `OrderBook` rejects other prices with `std::out_of_range` before any other check.
+  A `FastOrderBook` ladder must lie inside the domain, span at most INT32_MAX
+  levels, and `expectedOrders` must be at most INT32_MAX; the constructor throws
+  `std::invalid_argument` otherwise, before allocating anything.
+- **Per-level quantity:** a GoodTillCancel or GoodForDay order is rejected with
+  `std::overflow_error` when the orders already resting on the same side at its
+  price plus its quantity would exceed 2^64-1. Only the own side counts, and
+  FillAndKill, FillOrKill and market orders never rest, so they are never
+  rejected by this rule. Every level total and depth figure is therefore exact.
+- **Error precedence:** `std::out_of_range` (price, then `FastOrderBook`'s id
+  bound), then `std::invalid_argument` (zero quantity, resting id), then
+  `std::overflow_error`. A rejected order consumes no sequence number.
+- **Exceptions:** `cancelOrder`, `reduceOrder` and `advanceToNextDay` are
+  `noexcept` in both engines (and `FastOrderBook`'s never allocate).
+  `FastOrderBook::addLimitOrder/addMarketOrder` give the strong guarantee: if they
+  throw (including `std::bad_alloc`), nothing changed, not even the next sequence
+  number. `OrderBook`'s give the basic guarantee under `std::bad_alloc`: the book
+  stays consistent, but the trades of the failed call are lost.
+- **Copy/move:** `OrderBook` is move-only (a copy would share list iterators with
+  its source). `FastOrderBook` is neither copyable nor movable, because of the
+  published touch's atomics.
+- **Threads:** only `FastOrderBook::publishedTouch()`, `publishedBestBid()` and
+  `publishedBestAsk()` may be called from other threads while the owning thread
+  mutates the book. `publishedTouch()` returns a consistent pair (a seqlock); the
+  two single getters are each fresh but not consistent with each other.
 
 ## Layout
 
@@ -54,7 +89,8 @@ one matching thread.
 include/orderbook/   public headers (order_book.h, fast_order_book.h)
 src/                 engine implementations
 apps/                orderbook_cli.cpp: interactive terminal front-end
-tests/               unit_tests.cpp, differential_test.cpp + fuzz_core.h
+tests/               unit_tests.cpp, differential_test.cpp + fuzz_core.h,
+                     alloc_failure_test.cpp, torn_touch_test.cpp, perf_one_sided.cpp
 bench/               benchmark.cpp: throughput/latency benchmark
 ```
 
@@ -73,8 +109,8 @@ ctest --test-dir build -C Release --output-on-failure
 **Make** (g++/clang++ on Linux, macOS, or MSYS2/MinGW on Windows, where you can use `mingw32-make`):
 
 ```sh
-make          # builds build/orderbook_cli, unit_tests, differential_test, benchmark
-make test     # runs both test suites and a short benchmark smoke run
+make          # builds build/orderbook_cli, the test programs and benchmark
+make test     # runs every test program and a short benchmark smoke run
 make bench    # runs the full benchmark (BENCH_ARGS="mix 7 1 nolat" to choose)
 make run      # starts the CLI
 ```
@@ -125,6 +161,17 @@ when output isn't a terminal, or when `NO_COLOR` is set.
   `differential_test --list` shows the profiles; `--profile P --seeds N --ops M`
   sizes a run. A failure prints the seed and a ready-to-run
   `replay: differential_test --profile P --ops M --seed X -v` line.
+- **`alloc_failure_test`** replaces the global `operator new` to make every
+  allocation of scripted calls fail in turn, and checks that both books stay
+  consistent (and that `FastOrderBook` is unchanged, strong guarantee). It also
+  checks that cancel/reduce/day rolls never allocate, that bad `FastOrderBook`
+  ladders are rejected before allocating, and that depth queries allocate only
+  what they return.
+- **`torn_touch_test`** (ctest `torn_touch`) runs a writer thread against a reader
+  thread polling `publishedTouch()`, and fails if the reader ever sees a crossed
+  pair or one the book was never in. It is written to run under ThreadSanitizer.
+- **`perf_one_sided`** (Release builds only, ctest label `perf`) guards against
+  the old empty-side bitmap rescan with generous time bounds.
 - **`benchmark`** (not part of the test suite, apart from a short smoke run)
   replays deterministic workloads (`mix`, `churn`, `sweep`, `fok`, `mixwide`,
   `sparse`, `onesided`) against both engines, reports throughput and per-op

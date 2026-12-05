@@ -15,7 +15,7 @@
 // After every operation the harness compares, across all three: the result
 // (trades including Trade::sequence, bool/count results, and the exception
 // type), best bid/ask, spread, order count, current day, FastOrderBook's
-// published touch, L2 depth at a random depth and at SIZE_MAX (checked
+// published touch (publishedTouch() and the single getters), L2 depth at a random depth and at SIZE_MAX (checked
 // against exact sums), the full per-order L3 queues of both sides, findOrder()
 // for every live id plus a few dead ones, and finally checkInvariants() on
 // both engines (with the O(levels) full scan every 128 operations and at the
@@ -62,18 +62,12 @@ using orderbook::Trade;
 inline constexpr Quantity kMaxQty = std::numeric_limits<Quantity>::max();
 inline constexpr size_t   kAllLevels = std::numeric_limits<size_t>::max();
 
-// The price domain both engines will share once BF1 lands (+/-(2^62-1)).
-// The harness only ever generates prices inside it.
-inline constexpr Price kDomainMax = (Price{1} << 62) - 1;
-inline constexpr Price kDomainMin = -kDomainMax;
-
-// v1 limitation, removed by BF6: both engines keep per-level quantity totals
-// in a plain uint64_t that wraps silently. Until the engines reject an order
-// that would overflow its level, the generator keeps every level total
-// representable (it shrinks the order, or turns it into FillAndKill so it
-// cannot rest). Set to false once the BF6 reject rule exists, and teach the
-// Model that rule.
-inline constexpr bool kGuardLevelOverflow = true;
+// The price domain both engines share. Prices outside it are only generated
+// when the seed's ladder touches that edge of the domain, so "outside the
+// ladder" and "outside the domain" coincide and both engines must reject
+// them with std::out_of_range.
+inline constexpr Price kDomainMax = orderbook::kMaxValidPrice;
+inline constexpr Price kDomainMin = orderbook::kMinValidPrice;
 
 // ---- small utilities ----------------------------------------------------------
 
@@ -218,12 +212,29 @@ struct ModelOrder {
 class Model {
 public:
     // Applies a new order. Returns what a correct engine must return.
+    // Rejections, in precedence order: price outside the shared domain
+    // (out_of_range), zero quantity or resting id (invalid_argument), and a
+    // GTC/GFD order whose own-side level total plus its quantity exceeds
+    // 2^64-1 (overflow_error). None of them touches the book or the sequence.
     Outcome add(OrderId id, Side aggressor, bool isMarket, Price price, Quantity qty, TimeInForce tif) {
         Outcome r;
         lastFokRejected_ = false;
+        if (!isMarket && (price < kDomainMin || price > kDomainMax)) {
+            r.exc = Exc::OutOfRange;
+            return r;
+        }
         if (qty == 0 || live_.count(id) != 0) {
             r.exc = Exc::InvalidArgument;
             return r;
+        }
+        const bool mayRest = !isMarket && (tif == TimeInForce::GoodTillCancel || tif == TimeInForce::GoodForDay);
+        if (mayRest) {
+            U128 own = levelTotal(aggressor, price);
+            own.add(qty);
+            if (!own.fits64()) {
+                r.exc = Exc::Overflow;
+                return r;
+            }
         }
         std::vector<ModelOrder>& opposite = aggressor == Side::Buy ? asks_ : bids_;
         auto crosses = [&](Price p) { return isMarket || (aggressor == Side::Buy ? p <= price : p >= price); };
@@ -257,9 +268,7 @@ public:
         }
         opposite.erase(opposite.begin(), opposite.begin() + static_cast<std::ptrdiff_t>(consumed));
 
-        const bool rests = !isMarket && (tif == TimeInForce::GoodTillCancel || tif == TimeInForce::GoodForDay)
-                           && remaining > 0;
-        if (rests) {
+        if (mayRest && remaining > 0) {
             std::vector<ModelOrder>& own = aggressor == Side::Buy ? bids_ : asks_;
             // New order has the highest sequence: it goes after every order at
             // an equal or better price.
@@ -409,6 +418,8 @@ struct Profile {
     bool     narrowBand;      // prices within +/-5 ticks of a random-walk mid
     bool     passive;         // buys below / sells above mid: the book grows deep
     bool     edgeBases;       // also use bases that put the ladder at the domain edges
+    int      buyPct;          // % of new orders that buy (50 = balanced; high => the ask side is often empty)
+    int      hugeQtyPct;      // % of new orders with a quantity near UINT64_MAX / 2
     size_t   poolReserve;     // FastOrderBook expectedOrders (small => the pool grows)
     int      defaultSeeds, defaultOps;
     int      seedDivisor;     // with --seeds N this profile runs ceil(N / seedDivisor) seeds
@@ -416,15 +427,15 @@ struct Profile {
 
 inline const std::vector<Profile>& profiles() {
     static const std::vector<Profile> all = {
-        // name        about                                                  lo     hi        altHi       canc red day mkt qmax                edge  narrow passive edgeB pool  seeds  ops  div
-        {"wide",       "uniform prices over a 20,000-tick ladder (v1 mix)",   0,     20000,    0,          3,   3,  1, 10, 50,                 0,    false, false,  false, 512,  250,  1500, 1},
-        {"narrow",     "+/-5 ticks around a random-walk mid: deep queues",    0,     20000,    0,          6,   6,  1, 10, 50,                 0,    true,  false,  false, 512,  150,  2000, 1},
-        {"edge",       "130 levels; 60% of prices on edges / word bounds",   -64,    66,       0,          6,   6,  1, 10, 50,                 60,   false, false,  true,  512,  200,  1500, 1},
-        {"tiny",       "2-level ladder [7,9)",                                7,     9,        0,          8,   8,  2, 10, 20,                 0,    false, false,  false, 512,  200,  1000, 1},
-        {"churn",      "256 levels, 20% cancels and 15% reduces",             0,     256,      0,          20,  15, 1, 10, 50,                 0,    false, false,  false, 256,  200,  1500, 1},
-        {"deep",       "passive book of thousands of orders; pool grows",     0,     4096,     0,          4,   4,  0, 2,  50,                 0,    false, true,   false, 64,   2,    8000, 50},
-        {"bigqty",     "10 levels, quantities up to 2^62",                    0,     10,       0,          5,   5,  1, 10, Quantity{1} << 62,  0,    false, false,  false, 512,  150,  1000, 1},
-        {"wideladder", "1e6 / 1e7-tick ladders, mostly one-sided",            0,     1000000,  10000000,   3,   3,  1, 10, 50,                 0,    false, false,  false, 512,  2,    600,  100},
+        // name        about                                                  lo     hi        altHi       canc red day mkt qmax                edge  narrow passive edgeB buy huge pool  seeds  ops  div
+        {"wide",       "uniform prices over a 20,000-tick ladder (v1 mix)",   0,     20000,    0,          3,   3,  1, 10, 50,                 0,    false, false,  false, 50, 0,   512,  250,  1500, 1},
+        {"narrow",     "+/-5 ticks around a random-walk mid: deep queues",    0,     20000,    0,          6,   6,  1, 10, 50,                 0,    true,  false,  false, 50, 0,   512,  150,  2000, 1},
+        {"edge",       "130 levels; 60% of prices on edges / word bounds",   -64,    66,       0,          6,   6,  1, 10, 50,                 60,   false, false,  true,  50, 0,   512,  200,  1500, 1},
+        {"tiny",       "2-level ladder [7,9)",                                7,     9,        0,          8,   8,  2, 10, 20,                 0,    false, false,  false, 50, 0,   512,  200,  1000, 1},
+        {"churn",      "256 levels, 20% cancels and 15% reduces",             0,     256,      0,          20,  15, 1, 10, 50,                 0,    false, false,  false, 50, 0,   256,  200,  1500, 1},
+        {"deep",       "passive book of thousands of orders; pool grows",     0,     4096,     0,          4,   4,  0, 2,  50,                 0,    false, true,   false, 50, 0,   64,   2,    8000, 50},
+        {"bigqty",     "10 levels, quantities up to 2^62, 1% near 2^63",      0,     10,       0,          5,   5,  1, 10, Quantity{1} << 62,  0,    false, false,  false, 50, 1,   512,  150,  1000, 1},
+        {"wideladder", "1e6 / 1e7-tick ladders, mostly one-sided (85% buys)", 0,     1000000,  10000000,   3,   3,  1, 10, 50,                 0,    false, false,  false, 85, 0,   512,  2,    600,  100},
     };
     return all;
 }
@@ -524,9 +535,13 @@ public:
         r -= p_.dayPct;
 
         Op op;
-        op.side = (rng_.next() & 1) != 0 ? Side::Buy : Side::Sell;
+        op.side = p_.buyPct == 50 ? ((rng_.next() & 1) != 0 ? Side::Buy : Side::Sell)
+                                  : (rng_.pct() < p_.buyPct ? Side::Buy : Side::Sell);
         op.id = nextId_++;
         op.qty = quantity();
+        if (p_.hugeQtyPct > 0 && rng_.pct() < p_.hugeQtyPct) {
+            op.qty = kMaxQty / 2 - 500 + rng_.below(1001); // two of these can overflow a level
+        }
         if (r < p_.marketPct) {
             op.kind = OpKind::Market;
             op.tif = TimeInForce::FillAndKill;
@@ -550,16 +565,6 @@ public:
         }
         if (rng_.pct() < 1) op.qty = 0; // always rejected
 
-        if constexpr (kGuardLevelOverflow) {
-            if (op.kind == OpKind::Limit && op.qty > 0
-                && (op.tif == TimeInForce::GoodTillCancel || op.tif == TimeInForce::GoodForDay)) {
-                const U128 total = m.levelTotal(op.side, op.price);
-                const Quantity headroom = total.fits64() ? kMaxQty - total.lo : 0;
-                if (headroom == 0) op.tif = TimeInForce::FillAndKill;
-                else if (op.qty > headroom) op.qty = headroom;
-            }
-        }
-
         issued_.push_back(op.id);
         return op;
     }
@@ -578,6 +583,17 @@ private:
 
     Price price(Side side) {
         const Price n = hi_ - lo_;
+        // When the ladder touches an edge of the price domain, 1% of prices
+        // fall just (or far) outside it: both engines must reject them.
+        if ((lo_ == kDomainMin || hi_ == kDomainMax + 1) && rng_.below(100) == 0) {
+            const bool low = lo_ == kDomainMin && (hi_ != kDomainMax + 1 || (rng_.next() & 1) != 0);
+            switch (rng_.below(3)) {
+                case 0:  return low ? kDomainMin - 1 : kDomainMax + 1;
+                case 1:  return low ? std::numeric_limits<Price>::min() : std::numeric_limits<Price>::max();
+                default: return low ? kDomainMin - 1 - static_cast<Price>(rng_.below(1'000'000))
+                                    : kDomainMax + 1 + static_cast<Price>(rng_.below(1'000'000));
+            }
+        }
         if (p_.edgePct > 0 && rng_.pct() < p_.edgePct) {
             const Price candidates[] = {0, 1, 62, 63, 64, 65, 126, 127, 128, n - 2, n - 1};
             for (;;) {
@@ -632,7 +648,7 @@ struct RunConfig {
 };
 
 struct Stats {
-    long long seeds = 0, ops = 0, trades = 0, rejects = 0, fokKills = 0;
+    long long seeds = 0, ops = 0, trades = 0, rejects = 0, fokKills = 0, overflowRejects = 0, domainRejects = 0;
     size_t maxResting = 0, maxQueue = 0;
 };
 
@@ -712,9 +728,11 @@ inline void compareState(const OrderBook& ref, const FastOrderBook& fast, const 
                                      << " oracle=" << optPrice(spread));
     const Price pubBid = bb ? *bb : FastOrderBook::kNoPrice;
     const Price pubAsk = ba ? *ba : FastOrderBook::kNoPrice;
-    FUZZ_REQUIRE(fast.publishedBestBid() == pubBid && fast.publishedBestAsk() == pubAsk,
-                 "published touch " << fast.publishedBestBid() << "/" << fast.publishedBestAsk() << ", expected "
-                                    << pubBid << "/" << pubAsk);
+    const FastOrderBook::Touch touch = fast.publishedTouch();
+    FUZZ_REQUIRE(touch.bid == pubBid && touch.ask == pubAsk && fast.publishedBestBid() == pubBid
+                     && fast.publishedBestAsk() == pubAsk,
+                 "published touch " << touch.bid << "/" << touch.ask << " (getters " << fast.publishedBestBid() << "/"
+                                    << fast.publishedBestAsk() << "), expected " << pubBid << "/" << pubAsk);
 
     // L2 at a random depth in [0, 12] and at SIZE_MAX, against exact sums.
     for (size_t depth : {static_cast<size_t>(rng.below(13)), kAllLevels}) {
@@ -802,6 +820,8 @@ inline void runSeed(uint64_t seed, const Profile& p, const RunConfig& cfg, Stats
                 compareTrades(e.trades, r.trades, "OrderBook");
                 compareTrades(e.trades, f.trades, "FastOrderBook");
                 if (e.exc != Exc::None) ++st.rejects;
+                if (e.exc == Exc::Overflow) ++st.overflowRejects;
+                if (e.exc == Exc::OutOfRange) ++st.domainRejects;
                 if (model.lastFokRejected()) ++st.fokKills;
                 st.trades += static_cast<long long>(e.trades.size());
                 break;

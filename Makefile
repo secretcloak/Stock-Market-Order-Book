@@ -1,7 +1,8 @@
 # Simple alternative to CMake for g++/clang++ (Linux, macOS, MSYS2/MinGW).
 #   make            build everything into build/
-#   make test       build and run the unit + differential tests and a short
-#                   benchmark smoke run (cross-engine checksums)
+#   make test       build and run every test (unit, differential, allocation
+#                   failure, torn published touch, one-sided perf regression)
+#                   and a short benchmark smoke run (cross-engine checksums)
 #   make bench      build and run the full benchmark (BENCH_ARGS to override)
 #   make run        start the interactive CLI
 #   make clean
@@ -11,6 +12,7 @@
 CXX      ?= g++
 CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Wpedantic
 CPPFLAGS += -Iinclude
+THREAD_LIBS ?= -pthread
 ifneq ($(CHECK_INVARIANTS),)
 CPPFLAGS += -DORDERBOOK_CHECK_INVARIANTS
 endif
@@ -25,14 +27,18 @@ HEADERS := $(wildcard include/orderbook/*.h)
 CLI   := $(BUILD)/orderbook_cli$(EXE)
 UNIT  := $(BUILD)/unit_tests$(EXE)
 DIFF  := $(BUILD)/differential_test$(EXE)
+ALLOC := $(BUILD)/alloc_failure_test$(EXE)
+TORN  := $(BUILD)/torn_touch_test$(EXE)
+PERF  := $(BUILD)/perf_one_sided$(EXE)
 BENCH := $(BUILD)/benchmark$(EXE)
+TESTS := $(UNIT) $(DIFF) $(ALLOC) $(TORN) $(PERF)
 
 BENCH_ARGS       ?= all 5 1
 BENCH_SMOKE_ARGS := all 1 0.05 nolat
 
 .PHONY: all test bench run clean
 
-all: $(CLI) $(UNIT) $(DIFF) $(BENCH)
+all: $(CLI) $(TESTS) $(BENCH)
 
 $(BUILD)/%.o: %.cpp $(HEADERS)
 	@mkdir -p $(dir $@)
@@ -49,12 +55,24 @@ $(UNIT): $(BUILD)/tests/unit_tests.o $(LIB_OBJ)
 $(DIFF): $(BUILD)/tests/differential_test.o $(LIB_OBJ)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
+$(ALLOC): $(BUILD)/tests/alloc_failure_test.o $(LIB_OBJ)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
+$(TORN): $(BUILD)/tests/torn_touch_test.o $(LIB_OBJ)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(THREAD_LIBS)
+
+$(PERF): $(BUILD)/tests/perf_one_sided.o $(LIB_OBJ)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
 $(BENCH): $(BUILD)/bench/benchmark.o $(LIB_OBJ)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
-test: $(UNIT) $(DIFF) $(BENCH)
+test: $(TESTS) $(BENCH)
 	$(UNIT)
 	$(DIFF)
+	$(ALLOC)
+	$(TORN)
+	$(PERF)
 ifeq ($(CHECK_INVARIANTS),)
 	$(BENCH) $(BENCH_SMOKE_ARGS)
 endif
