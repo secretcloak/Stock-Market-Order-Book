@@ -7,16 +7,32 @@
 #   make check-cli  only the CLI golden-transcript tests (tests/cli/)
 #   make bench      build and run the full benchmark (BENCH_ARGS to override)
 #   make run        start the interactive CLI
-#   make clean
+#   make clean      remove the build directory ($(BUILD), default build/)
+#
+#   make check-ubsan  build into build-ubsan with UBSan in trap mode,
+#                   _GLIBCXX_ASSERTIONS and per-call invariant checks, then
+#                   run the tests there (works on MinGW, which has no ASan)
 #
 #   make CHECK_INVARIANTS=1   re-verify both books after every mutating call
+#   make WERROR=1             treat warnings as errors (as CI does)
 #   make BUILD=build-dbg CXXFLAGS="..."   separate build dir / flags
+#   make test DIFF_ARGS="--seeds 500 --ops 800"   smaller differential run
 CXX      ?= g++
-CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Wpedantic
+# The same warning set as the CMake target orderbook_warnings.
+# Clang 18 also reports fields left out of designated initializers, which the
+# code does on purpose (they keep their default member initializers).
+WARNINGS ?= -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wold-style-cast
+ifneq ($(findstring clang,$(shell $(CXX) --version 2>/dev/null)),)
+WARNINGS += -Wno-missing-field-initializers
+endif
+CXXFLAGS ?= -std=c++20 -O2 $(WARNINGS)
 CPPFLAGS += -Iinclude
 THREAD_LIBS ?= -pthread
 ifneq ($(CHECK_INVARIANTS),)
 CPPFLAGS += -DORDERBOOK_CHECK_INVARIANTS
+endif
+ifneq ($(WERROR),)
+override CXXFLAGS += -Werror
 endif
 
 BUILD := build
@@ -38,7 +54,10 @@ TESTS := $(UNIT) $(DIFF) $(ALLOC) $(TORN) $(PERF)
 BENCH_ARGS       ?= all 5 1
 BENCH_SMOKE_ARGS := all 1 0.05 nolat
 
-.PHONY: all test check-cli bench run clean
+DIFF_ARGS        ?=
+UBSAN_CXXFLAGS   := -std=c++20 -O1 -g -fsanitize=undefined -fsanitize-undefined-trap-on-error -D_GLIBCXX_ASSERTIONS $(WARNINGS)
+
+.PHONY: all test check-cli check-ubsan bench run clean
 
 all: $(CLI) $(TESTS) $(BENCH)
 
@@ -71,7 +90,7 @@ $(BENCH): $(BUILD)/bench/benchmark.o $(LIB_OBJ)
 
 test: $(TESTS) $(BENCH) $(CLI)
 	$(UNIT)
-	$(DIFF)
+	$(DIFF) $(DIFF_ARGS)
 	$(ALLOC)
 	$(TORN)
 	$(PERF)
@@ -84,6 +103,11 @@ endif
 # checked-in expected files (see tests/cli/README.md).
 check-cli: $(CLI)
 	bash tests/cli/run_cli_tests.sh $(CLI) tests/cli
+
+# UBSan in trap mode needs no runtime library, so it also works with MinGW:
+# any undefined behaviour stops the program with an illegal instruction.
+check-ubsan:
+	$(MAKE) BUILD=build-ubsan CHECK_INVARIANTS=1 CXXFLAGS="$(UBSAN_CXXFLAGS)" test
 
 bench: $(BENCH)
 	$(BENCH) $(BENCH_ARGS)

@@ -70,6 +70,13 @@
 
 namespace orderbook {
 
+// MSVC /W4 reports C4324 ("structure was padded due to alignment specifier")
+// for the cache-line-aligned published touch below; that padding is the point.
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
+
 class FastOrderBook {
 public:
     // Marks an empty side in the published touch. Never a valid price:
@@ -382,5 +389,9 @@ private:
     bool wouldCross(Side side, size_t levelIdx) const noexcept;
     void validateNewOrder(OrderId id, Quantity quantity, const char* where) const;
 };
+
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 } // namespace orderbook
