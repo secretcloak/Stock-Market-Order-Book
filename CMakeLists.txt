@@ -86,6 +86,22 @@ if(BUILD_TESTING)
         endif()
     endif()
 
+    # CLI golden transcripts: one test per tests/cli/<case>.in. Each feeds the
+    # case's input to orderbook_cli (NO_COLOR=1) and compares exit code,
+    # stderr and stdout with the checked-in expected files; see
+    # tests/cli/README.md. 'make check-cli' runs the same cases.
+    file(GLOB ORDERBOOK_CLI_CASES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/*.in")
+    foreach(case_input IN LISTS ORDERBOOK_CLI_CASES)
+        get_filename_component(case_name "${case_input}" NAME_WE)
+        add_test(NAME cli_${case_name}
+                 COMMAND ${CMAKE_COMMAND}
+                         "-DEXE=$<TARGET_FILE:orderbook_cli>"
+                         "-DCASE=${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/${case_name}"
+                         "-DOUT_DIR=${CMAKE_CURRENT_BINARY_DIR}/cli_actual"
+                         -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/run_cli_test.cmake")
+        set_tests_properties(cli_${case_name} PROPERTIES LABELS cli TIMEOUT 120)
+    endforeach()
+
     # Short benchmark run: timing is not asserted, but it exits non-zero if
     # the two engines' result checksums disagree on any workload. Skipped when
     # every call re-verifies the whole book: the benchmark's books hold tens of

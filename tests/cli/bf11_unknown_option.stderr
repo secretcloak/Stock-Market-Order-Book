@@ -1,0 +1,3 @@
+orderbook_cli: unknown option '--clasic'
+usage: orderbook_cli [--fast | --classic] [--max-order-id N] [SYMBOL]
+Try 'orderbook_cli --help' for more information.

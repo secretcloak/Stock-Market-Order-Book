@@ -1,0 +1,8 @@
+buy 1.00 5
+sell 1.00 2
+
+cancel 1
+reduce 2 1
+BOOK 3
+quit
+buy 9.00 9

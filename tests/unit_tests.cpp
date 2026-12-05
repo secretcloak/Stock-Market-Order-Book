@@ -19,6 +19,9 @@
 #include "orderbook/fast_order_book.h"
 #include "orderbook/order_book.h"
 
+// The CLI's parsing/formatting helpers (header-only, so they are testable).
+#include "../apps/cli_format.h"
+
 #include <cstdint>
 #include <iostream>
 #include <iterator>
@@ -1192,6 +1195,78 @@ void exerciseMovedBook(OrderBook& b) {
     CHECK(b.orderCount() == 1 && !b.bestAsk().has_value());
 }
 
+// ---- CLI helpers (apps/cli_format.h) ----------------------------------------
+
+void test_cli_format_ticks() {
+    using cli::formatTicks;
+    // BF10: exact integer formatting, never through a double.
+    CHECK(formatTicks(0) == "0.00");
+    CHECK(formatTicks(5) == "0.05");
+    CHECK(formatTicks(10) == "0.10");
+    CHECK(formatTicks(-1) == "-0.01");
+    CHECK(formatTicks(-100) == "-1.00");
+    CHECK(formatTicks(123456) == "1234.56");
+    CHECK(formatTicks(9007199254740993) == "90071992547409.93"); // 2^53 + 1: a double would print ...92
+    CHECK(formatTicks(kMaxValidPrice) == "46116860184273879.03");
+    CHECK(formatTicks(kMinValidPrice) == "-46116860184273879.03");
+    CHECK(formatTicks(std::numeric_limits<Price>::min()) == "-92233720368547758.08");
+    CHECK(formatTicks(std::numeric_limits<Price>::max()) == "92233720368547758.07");
+    CHECK(cli::padLeft("ab", 4) == "  ab" && cli::padLeft("abcdef", 4) == "abcdef" && cli::padLeft("", 2) == "  ");
+}
+
+void test_cli_parsers() {
+    using cli::parseCount;
+    using cli::parseId;
+    using cli::parsePrice;
+    using cli::parseQuantity;
+    using cli::parseTif;
+
+    // BF9: ids are plain digits; no sign, junk, trailing text or overflow.
+    CHECK(parseId("0") == OrderId{0});
+    CHECK(parseId("42") == OrderId{42});
+    CHECK(parseId("007") == OrderId{7});
+    CHECK(parseId("18446744073709551615") == std::numeric_limits<OrderId>::max());
+    CHECK(!parseId("18446744073709551616"));
+    CHECK(!parseId("99999999999999999999"));
+    CHECK(!parseId(""));
+    CHECK(!parseId("-1"));
+    CHECK(!parseId("-18446744073709551615"));
+    CHECK(!parseId("+1"));
+    CHECK(!parseId("2xyz"));
+    CHECK(!parseId("1.2"));
+    CHECK(!parseId(" 1"));
+    CHECK(!parseId("1 "));
+    CHECK(!parseId("0x10"));
+    CHECK(parseQuantity("0") == Quantity{0});
+    CHECK(parseQuantity("18446744073709551615") == std::numeric_limits<Quantity>::max());
+    CHECK(!parseQuantity("-5") && !parseQuantity("5e3") && !parseQuantity("18446744073709551616"));
+
+    CHECK(parseCount("1") == size_t{1});
+    CHECK(parseCount("25") == size_t{25});
+    CHECK(!parseCount("0") && !parseCount("-1") && !parseCount("5x") && !parseCount(""));
+
+    CHECK(parsePrice("100") == Price{10000});
+    CHECK(parsePrice("100.") == Price{10000});
+    CHECK(parsePrice("100.5") == Price{10050});
+    CHECK(parsePrice("100.05") == Price{10005});
+    CHECK(parsePrice("0") == Price{0});
+    CHECK(parsePrice("0.01") == Price{1});
+    CHECK(parsePrice("90071992547409.93") == Price{9007199254740993});
+    CHECK(parsePrice("92233720368547758.07") == std::numeric_limits<Price>::max());
+    CHECK(!parsePrice("92233720368547758.08"));
+    CHECK(!parsePrice("100000000000000000000"));
+    CHECK(!parsePrice("100.123")); // finer than a tick
+    CHECK(!parsePrice(".5") && !parsePrice("") && !parsePrice("-1.00") && !parsePrice("1.2.3"));
+    CHECK(!parsePrice("1e5") && !parsePrice("abc") && !parsePrice("1.x") && !parsePrice("1,00"));
+
+    CHECK(parseTif("") == TimeInForce::GoodTillCancel);
+    CHECK(parseTif("GTC") == TimeInForce::GoodTillCancel);
+    CHECK(parseTif("ioc") == TimeInForce::FillAndKill && parseTif("Fak") == TimeInForce::FillAndKill);
+    CHECK(parseTif("fok") == TimeInForce::FillOrKill && parseTif("gfd") == TimeInForce::GoodForDay);
+    CHECK(!parseTif("day"));
+}
+
+
 void test_reference_move() {
     OrderBook a("A");
     fillForMove(a);
@@ -1494,6 +1569,10 @@ int main() {
     currentEngine = "OrderBook";
     test_reference_price_domain();
     test_reference_move();
+
+    currentEngine = "cli_format";
+    test_cli_format_ticks();
+    test_cli_parsers();
 
     test_reference_invariants();
     test_fast_invariants();
