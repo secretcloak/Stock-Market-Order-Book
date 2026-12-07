@@ -572,13 +572,18 @@ void runWorkload(const Workload& w, int reps, bool latency) {
 
 void usage() {
     std::printf("usage: benchmark [mix|churn|sweep|fok|mixwide|sparse|onesided|all] [reps] [opsScale] "
-                "[nolat,fastonly,refonly]\n");
+                "[nolat,fastonly,refonly]\n"
+                "       (mix-wide, sparse-wide and onesided-wide, the names the results print, are accepted too)\n");
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
-    const std::string which = argc > 1 ? argv[1] : "all";
+    std::string which = argc > 1 ? argv[1] : "all";
+    // The display names the results print are accepted as aliases.
+    if (which == "mix-wide") which = "mixwide";
+    if (which == "sparse-wide") which = "sparse";
+    if (which == "onesided-wide") which = "onesided";
     if (which == "-h" || which == "--help") {
         usage();
         return 0;

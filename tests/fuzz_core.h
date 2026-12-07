@@ -18,8 +18,9 @@
 //
 // After every operation the harness compares, across all three: the result
 // (trades including Trade::sequence, bool/count results, modifyOrder's
-// engaged/nullopt result, and the exception type), lastExecution() (with
-// operator==, and filled + rested + canceled == the submitted quantity),
+// engaged/nullopt result, and the exception type), lastExecution() (each
+// engine's own report is first checked to balance, filled + rested +
+// canceled == the quantity the op submitted, then compared with operator==),
 // best bid/ask, spread, order count, current day, FastOrderBook's
 // published touch (publishedTouch() and the single getters), L2 depth at a random depth and at SIZE_MAX (checked
 // against exact sums), the full per-order L3 queues of both sides, findOrder()
@@ -77,8 +78,15 @@ inline constexpr size_t   kAllLevels = std::numeric_limits<size_t>::max();
 // when the seed's ladder touches that edge of the domain, so "outside the
 // ladder" and "outside the domain" coincide and both engines must reject
 // them with std::out_of_range.
-inline constexpr Price kDomainMax = orderbook::kMaxValidPrice;
-inline constexpr Price kDomainMin = orderbook::kMinValidPrice;
+//
+// Written out here rather than taken from order_book.h, so that the oracle
+// stays independent of the engines: a drifted engine constant breaks the
+// build below, and a deliberate change of the domain has to be made in both
+// places.
+inline constexpr Price kDomainMax = (Price{1} << 62) - 1;
+inline constexpr Price kDomainMin = -kDomainMax;
+static_assert(kDomainMax == orderbook::kMaxValidPrice && kDomainMin == orderbook::kMinValidPrice,
+              "the oracle's price domain differs from the engines' (order_book.h)");
 
 // ---- small utilities ----------------------------------------------------------
 
@@ -181,6 +189,18 @@ inline std::string describeReport(const ExecutionReport& r) {
     s << "{id=" << r.id << " " << statusName(r.status) << " filled=" << r.filled << " rested=" << r.rested
       << " canceled=" << r.canceled << "}";
     return s.str();
+}
+
+// An engine's ExecutionReport must account for every unit of the quantity the
+// operation submitted (the order quantity, or newQuantity for modifyOrder):
+// filled + rested + canceled == base, with no term able to wrap. Checked on
+// the engines' own reports, so it holds even if the comparison with the
+// oracle's report were ever relaxed.
+inline void checkReportBalances(const ExecutionReport& r, Quantity base, const char* engine) {
+    if (r.status == ExecutionStatus::None) return;
+    FUZZ_REQUIRE(r.filled <= base && r.rested <= base - r.filled && r.canceled == base - r.filled - r.rested,
+                 engine << " lastExecution " << describeReport(r) << " does not add up to the submitted quantity "
+                        << base);
 }
 
 inline bool sameTrade(const Trade& a, const Trade& b) {
@@ -920,16 +940,17 @@ inline void compareState(const OrderBook& ref, const FastOrderBook& fast, const 
                          Generator& gen, bool fullScan, Stats& st) {
     model.selfCheck();
 
-    // The last execution report: equal everywhere (also after calls that
-    // threw or did not submit anything), and balanced.
+    // The last execution report: each engine's own report balances against
+    // the quantity the last reporting op submitted (lastReportBase() is that
+    // op's quantity, taken from the op, not from any report), and all three
+    // are equal (also after calls that threw or did not submit anything).
+    checkReportBalances(ref.lastExecution(), model.lastReportBase(), "OrderBook");
+    checkReportBalances(fast.lastExecution(), model.lastReportBase(), "FastOrderBook");
     const ExecutionReport& report = model.lastReport();
     FUZZ_REQUIRE(ref.lastExecution() == report && fast.lastExecution() == report,
                  "lastExecution OrderBook=" << describeReport(ref.lastExecution()) << " FastOrderBook="
                                             << describeReport(fast.lastExecution()) << " oracle="
                                             << describeReport(report));
-    FUZZ_REQUIRE(report.status == ExecutionStatus::None
-                     || report.filled + report.rested + report.canceled == model.lastReportBase(),
-                 "oracle: report " << describeReport(report) << " does not add up to " << model.lastReportBase());
 
     FUZZ_REQUIRE(ref.orderCount() == model.count() && fast.orderCount() == model.count(),
                  "orderCount OrderBook=" << ref.orderCount() << " FastOrderBook=" << fast.orderCount()

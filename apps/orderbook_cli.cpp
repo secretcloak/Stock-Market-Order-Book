@@ -29,9 +29,10 @@
 //                             instead of trading if it would cross
 //   market buy <qty>          market buy,  e.g. market buy 15
 //   market sell <qty>         market sell, e.g. market sell 15
-//   modify <id> <price> <qty> cancel-replace a resting order: a lower qty at
-//                             the same price keeps its queue priority, any
-//                             other change moves it to the back (and may trade)
+//   modify <id> <price> <qty> cancel-replace a resting order: the same price
+//                             with a qty that does not grow (lower or equal)
+//                             keeps its queue priority, any other change moves
+//                             it to the back (and may trade)
 //   cancel <id>               cancel a resting order by id
 //   reduce <id> <qty>         shrink a resting order to <qty>, keeping its queue priority
 //   advanceday                end the trading day (prunes gfd orders)
@@ -302,9 +303,10 @@ void printHelp(std::ostream& out) {
         "  market buy <qty>      market buy,  e.g. market buy 15\n"
         "  market sell <qty>     market sell, e.g. market sell 15\n"
         "  modify <id> <price> <qty>  replace a resting order's price and\n"
-        "                        remaining qty: a lower qty at the same price\n"
-        "                        keeps its place in the queue; anything else\n"
-        "                        moves it to the back and may trade\n"
+        "                        remaining qty: the same price with a qty that\n"
+        "                        does not grow (lower or equal) keeps its place\n"
+        "                        in the queue; anything else moves it to the\n"
+        "                        back and may trade\n"
         "  cancel <id>           cancel a resting order by id\n"
         "  reduce <id> <qty>     shrink a resting order to <qty> (keeps its\n"
         "                        place in the queue)\n"
@@ -320,7 +322,9 @@ void printHelp(std::ostream& out) {
         "Prices are dollars with at most two decimals; ids, quantities and\n"
         "counts are whole numbers. A malformed command (or one with extra\n"
         "words) only prints its usage. Each order gets the next free id, shown\n"
-        "as #id; an order refused with 'rejected: ...' uses no id.\n";
+        "as #id; an order refused with 'rejected: ...' (no #id echo) uses no\n"
+        "id, but a killed fok or a crossing post-only order ('rejected -- ...'\n"
+        "after its #id echo) was entered and uses its id up.\n";
 }
 
 constexpr const char* kUsageLine = "usage: orderbook_cli [--fast | --classic] [--max-order-id N] [SYMBOL]\n";

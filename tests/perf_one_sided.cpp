@@ -6,6 +6,12 @@
 // ~150,000 word reads (~250 us per add+cancel pair, ~5 s for this test). With
 // the exact best index and per-side level counts, both are O(1) (~2 ms).
 //
+// A second phase empties a side on every cancel: on fresh, empty books it
+// adds and cancels the only bid at the top of the ladder, then the only ask
+// at the bottom. Cancelling the last level of a side must take the "side is
+// now empty" shortcut; scanning the bitmap from the emptied level instead
+// walks the whole ladder on every cancel (~850x slower).
+//
 // The bounds are ~500x above the expected times, so this only catches the
 // algorithmic regression, not noise. It is meant for optimized builds (CMake
 // registers it for Release only, label "perf") and skips itself when
@@ -45,16 +51,38 @@ int main() {
     }
     const auto t2 = Clock::now();
 
+    // Phase 2: every cancel empties its side (bid at the top, ask at the bottom).
+    FastOrderBook bidOnly("B", 0, 10'000'000, 16, 1000);
+    FastOrderBook askOnly("A", 0, 10'000'000, 16, 1000);
+    const auto t3 = Clock::now();
+    for (int i = 0; i < kPairs; ++i) {
+        (void)bidOnly.addLimitOrder(1, Side::Buy, 9'999'999, 1);
+        if (!bidOnly.cancelOrder(1)) ok = false;
+    }
+    const auto t4 = Clock::now();
+    for (int i = 0; i < kPairs; ++i) {
+        (void)askOnly.addLimitOrder(1, Side::Sell, 0, 1);
+        if (!askOnly.cancelOrder(1)) ok = false;
+    }
+    const auto t5 = Clock::now();
+
     const double pairs = std::chrono::duration<double>(t1 - t0).count();
     const double queries = std::chrono::duration<double>(t2 - t1).count();
+    const double emptyingBids = std::chrono::duration<double>(t4 - t3).count();
+    const double emptyingAsks = std::chrono::duration<double>(t5 - t4).count();
     std::printf("perf_one_sided: %d add+cancel pairs in %.4fs (budget %.1fs), %d bestAsk() on the empty side in "
                 "%.4fs (budget %.1fs)\n",
                 kPairs, pairs, kPairBudget, kQueries, queries, kQueryBudget);
-    if (!ok || empty != kQueries || book.orderCount() != 1 || book.bestBid() != 5'000'000) {
+    std::printf("perf_one_sided: %d add+cancel pairs emptying the bid side in %.4fs, emptying the ask side in "
+                "%.4fs (budget %.1fs each)\n",
+                kPairs, emptyingBids, emptyingAsks, kPairBudget);
+    if (!ok || empty != kQueries || book.orderCount() != 1 || book.bestBid() != 5'000'000
+        || bidOnly.orderCount() != 0 || bidOnly.bestBid().has_value() || askOnly.orderCount() != 0
+        || askOnly.bestAsk().has_value()) {
         std::printf("FAIL: wrong results\n");
         return 1;
     }
-    if (pairs > kPairBudget || queries > kQueryBudget) {
+    if (pairs > kPairBudget || queries > kQueryBudget || emptyingBids > kPairBudget || emptyingAsks > kPairBudget) {
         std::printf("FAIL: the one-sided book is far slower than expected (empty-side rescan?)\n");
         return 1;
     }

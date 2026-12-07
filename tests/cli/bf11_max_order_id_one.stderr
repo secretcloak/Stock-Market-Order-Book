@@ -1,0 +1,3 @@
+orderbook_cli: invalid --max-order-id '1' (must be a whole number from 2 to 100000000)
+usage: orderbook_cli [--fast | --classic] [--max-order-id N] [SYMBOL]
+Try 'orderbook_cli --help' for more information.

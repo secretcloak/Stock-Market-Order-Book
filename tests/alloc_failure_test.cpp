@@ -335,12 +335,14 @@ void runScenarios() {
             for (OrderId id = 1; id <= 20; ++id) (void)b.addLimitOrder(id, Side::Buy, 100 + static_cast<Price>(id), 2);
         },
         [](Engine& b) { (void)b.addLimitOrder(50, Side::Sell, 105, 100, TIF::GoodForDay); });
+    // 17 fills: one more than FastOrderBook's initial trade-scratch reserve
+    // (16), so addMarketOrder itself has to grow it (its reservation step).
     scenario<Engine>(
         "market sell",
         [](Engine& b) {
-            for (OrderId id = 1; id <= 20; ++id) (void)b.addLimitOrder(id, Side::Buy, 100 + static_cast<Price>(id), 1);
+            for (OrderId id = 1; id <= 17; ++id) (void)b.addLimitOrder(id, Side::Buy, 100 + static_cast<Price>(id), 1);
         },
-        [](Engine& b) { (void)b.addMarketOrder(30, Side::Sell, 15); });
+        [](Engine& b) { (void)b.addMarketOrder(30, Side::Sell, 17); });
     scenario<Engine>(
         "fill-or-kill across levels",
         [](Engine& b) {

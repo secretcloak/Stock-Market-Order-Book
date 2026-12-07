@@ -139,5 +139,8 @@ if(BUILD_TESTING)
     if(ORDERBOOK_BENCH AND NOT ORDERBOOK_CHECK_INVARIANTS)
         add_test(NAME benchmark_smoke COMMAND benchmark all 1 0.05 nolat)
         set_tests_properties(benchmark_smoke PROPERTIES LABELS bench TIMEOUT 600)
+        # The workload names the results print are accepted on the command line.
+        add_test(NAME benchmark_alias COMMAND benchmark sparse-wide 1 0.01 nolat)
+        set_tests_properties(benchmark_alias PROPERTIES LABELS bench TIMEOUT 600)
     endif()
 endif()

@@ -28,6 +28,22 @@ namespace orderbook {
 
 OrderBook::OrderBook(std::string symbol) : symbol_(std::move(symbol)) {}
 
+// Member-wise, like the defaulted version, but a self-move is a no-op (see
+// the header). Every data member must be listed here.
+OrderBook& OrderBook::operator=(OrderBook&& other) {
+    if (this != &other) {
+        bids_ = std::move(other.bids_);
+        asks_ = std::move(other.asks_);
+        orderLocations_ = std::move(other.orderLocations_);
+        symbol_ = std::move(other.symbol_);
+        nextSequence_ = other.nextSequence_;
+        currentDay_ = other.currentDay_;
+        lastExecution_ = other.lastExecution_;
+        goodForDayOrders_ = std::move(other.goodForDayOrders_);
+    }
+    return *this;
+}
+
 std::vector<Trade> OrderBook::match(Order& incoming) {
     std::vector<Trade> trades;
 
@@ -107,24 +123,32 @@ void OrderBook::validateNewOrder(OrderId id, Quantity quantity) const {
     }
 }
 
-Quantity OrderBook::ownSideLevelTotal(Side side, Price price) const {
+OrderBook::LevelHint OrderBook::levelHint(Side side, Price price) {
+    LevelHint hint;
     if (side == Side::Buy) {
-        auto it = bids_.find(price);
-        return it == bids_.end() ? 0 : it->second.total;
+        hint.bid = bids_.lower_bound(price);
+    } else {
+        hint.ask = asks_.lower_bound(price);
     }
-    auto it = asks_.find(price);
-    return it == asks_.end() ? 0 : it->second.total;
+    return hint;
 }
 
-void OrderBook::restOrder(const Order& order) {
+Quantity OrderBook::levelTotal(Side side, Price price, const LevelHint& hint) const {
+    if (side == Side::Buy) {
+        return hint.bid != bids_.end() && hint.bid->first == price ? hint.bid->second.total : 0;
+    }
+    return hint.ask != asks_.end() && hint.ask->first == price ? hint.ask->second.total : 0;
+}
+
+void OrderBook::restOrder(const Order& order, const LevelHint& hint) {
     // (a) The only allocation of the new order's node happens here, before
     //     anything in the book changes.
     std::list<Order> node;
     node.push_back(order);
-    restNode(node);
+    restNode(node, hint);
 }
 
-void OrderBook::restNode(std::list<Order>& node) {
+void OrderBook::restNode(std::list<Order>& node, const LevelHint& hint) {
     const auto it = node.begin(); // stays valid (and points into the level) after the splice below
     const Order& order = *it;
 
@@ -136,8 +160,9 @@ void OrderBook::restNode(std::list<Order>& node) {
     //     order that is not in the book.
     Level* level = nullptr;
     try {
-        level = order.side == Side::Buy ? &bids_.try_emplace(order.price).first->second
-                                        : &asks_.try_emplace(order.price).first->second;
+        // hint is lower_bound(price): the level itself, or where it goes.
+        level = order.side == Side::Buy ? &bids_.try_emplace(hint.bid, order.price)->second
+                                        : &asks_.try_emplace(hint.ask, order.price)->second;
     } catch (...) {
         orderLocations_.erase(locIt);
         throw;
@@ -178,7 +203,10 @@ std::vector<Trade> OrderBook::addLimitOrder(OrderId id, Side side, Price price, 
     // Matching only ever consumes the opposite side, so the own-side total at
     // this price is the same before and after matching: checking up front,
     // with the full quantity, is exact for the level the remainder would join.
-    if (mayRest && ownSideLevelTotal(side, price) > std::numeric_limits<Quantity>::max() - quantity) {
+    // The same lookup is the insertion hint for restOrder below.
+    LevelHint hint;
+    if (mayRest) hint = levelHint(side, price);
+    if (mayRest && levelTotal(side, price, hint) > std::numeric_limits<Quantity>::max() - quantity) {
         throw std::overflow_error("OrderBook::addLimitOrder: resting quantity at this price would overflow");
     }
 
@@ -207,7 +235,7 @@ std::vector<Trade> OrderBook::addLimitOrder(OrderId id, Side side, Price price, 
 
     const bool rests = mayRest && order.quantity > 0;
     if (rests) {
-        restOrder(order);
+        restOrder(order, hint);
         if (tif == TimeInForce::GoodForDay) {
             goodForDayOrders_.push_back(GoodForDayEntry{id, order.sequence}); // capacity reserved above
         }
@@ -264,7 +292,8 @@ std::optional<std::vector<Trade>> OrderBook::modifyOrder(OrderId id, Price newPr
 
     // (4) The order loses priority: the overflow rule at the level it would
     //     join, not counting the order itself.
-    Quantity own = ownSideLevelTotal(loc.side, newPrice);
+    LevelHint hint = levelHint(loc.side, newPrice);
+    Quantity own = levelTotal(loc.side, newPrice, hint);
     if (newPrice == current.price) own -= current.quantity;
     if (own > std::numeric_limits<Quantity>::max() - newQuantity) {
         throw std::overflow_error("OrderBook::modifyOrder: resting quantity at this price would overflow");
@@ -287,7 +316,19 @@ std::optional<std::vector<Trade>> OrderBook::modifyOrder(OrderId id, Price newPr
     level->total -= current.quantity;
     node.splice(node.begin(), level->orders, loc.it); // never throws or allocates
     if (level->orders.empty()) {
-        if (loc.side == Side::Buy) bids_.erase(loc.price); else asks_.erase(loc.price);
+        // If the hint was the level being erased, the next level takes its
+        // place as lower_bound(newPrice).
+        if (loc.side == Side::Buy) {
+            const auto it = bids_.find(loc.price);
+            const bool wasHint = it == hint.bid;
+            const auto next = bids_.erase(it);
+            if (wasHint) hint.bid = next;
+        } else {
+            const auto it = asks_.find(loc.price);
+            const bool wasHint = it == hint.ask;
+            const auto next = asks_.erase(it);
+            if (wasHint) hint.ask = next;
+        }
     }
     orderLocations_.erase(locIt);
 
@@ -301,7 +342,7 @@ std::optional<std::vector<Trade>> OrderBook::modifyOrder(OrderId id, Price newPr
     if (remaining > 0) {
         const Sequence sequence = order.sequence;
         const TimeInForce tif = order.tif;
-        restNode(node);
+        restNode(node, hint);
         if (tif == TimeInForce::GoodForDay) {
             // The old entry goes stale (its sequence no longer matches), so
             // the order is still pruned exactly once.
