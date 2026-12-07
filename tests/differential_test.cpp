@@ -34,6 +34,7 @@
 #include <cstdlib>
 #include <exception>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -88,9 +89,36 @@ void printProfiles() {
     }
 }
 
+// The oracle's own checks must be able to fail: feed checkReportBalances
+// reports that do and do not add up, and require it to reject the bad ones.
+bool selfTestOracleChecks() {
+    using fuzz::ExecutionReport;
+    using fuzz::ExecutionStatus;
+    auto rejects = [](const ExecutionReport& r, fuzz::Quantity base) {
+        try {
+            fuzz::checkReportBalances(r, base, "self-test");
+        } catch (const fuzz::Divergence&) {
+            return true;
+        }
+        return false;
+    };
+    const fuzz::Quantity big = std::numeric_limits<fuzz::Quantity>::max();
+    const bool ok =
+        !rejects(ExecutionReport{1, ExecutionStatus::PartiallyFilled, 3, 7, 0}, 10)
+        && !rejects(ExecutionReport{1, ExecutionStatus::Canceled, 4, 0, 6}, 10)
+        && !rejects(ExecutionReport{}, 10)                                              // None: nothing to check
+        && rejects(ExecutionReport{1, ExecutionStatus::Filled, 10, 0, 1}, 10)           // one unit too many
+        && rejects(ExecutionReport{1, ExecutionStatus::Canceled, 2, 0, 7}, 10)          // one unit missing
+        && rejects(ExecutionReport{1, ExecutionStatus::PartiallyFilled, 11, 0, big}, 10) // wraps to 10
+        && rejects(ExecutionReport{1, ExecutionStatus::Resting, 0, big, 11}, 10);       // wraps to 10
+    if (!ok) std::cerr << "differential test: the oracle's ExecutionReport balance check is broken\n";
+    return ok;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+    if (!selfTestOracleChecks()) return 1;
     std::string profileName = "all";
     std::optional<int> seedsArg, opsArg;
     uint64_t start = 1;

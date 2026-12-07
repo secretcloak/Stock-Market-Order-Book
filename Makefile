@@ -14,9 +14,14 @@
 #                   run the tests there (works on MinGW, which has no ASan)
 #
 #   make CHECK_INVARIANTS=1   re-verify both books after every mutating call
+#                             (rebuilds $(BUILD) if it was built without)
 #   make WERROR=1             treat warnings as errors (as CI does)
 #   make BUILD=build-dbg CXXFLAGS="..."   separate build dir / flags
 #   make test DIFF_ARGS="--seeds 500 --ops 800"   smaller differential run
+#
+# The compile/link command line is recorded in $(BUILD)/.flags; whenever it
+# changes (other CXXFLAGS, CHECK_INVARIANTS=1, WERROR=1, ...), everything in
+# $(BUILD) is rebuilt, so objects built with other flags are never reused.
 CXX      ?= g++
 # The same warning set as the CMake target orderbook_warnings.
 # Clang 18 also reports fields left out of designated initializers, which the
@@ -57,36 +62,47 @@ BENCH_SMOKE_ARGS := all 1 0.05 nolat
 DIFF_ARGS        ?=
 UBSAN_CXXFLAGS   := -std=c++20 -O1 -g -fsanitize=undefined -fsanitize-undefined-trap-on-error -D_GLIBCXX_ASSERTIONS $(WARNINGS)
 
-.PHONY: all test check-cli check-ubsan bench run clean
+.PHONY: all test check-cli check-ubsan bench run clean FORCE
 
 all: $(CLI) $(TESTS) $(BENCH)
 
-$(BUILD)/%.o: %.cpp $(HEADERS)
+# Flags stamp: rewritten (new mtime) only when the command line differs from
+# the recorded one, so every object and executable depends on it. (Single
+# quotes are dropped from the recorded text; it is only a fingerprint.)
+FLAGS_STAMP := $(BUILD)/.flags
+FLAGS_TEXT  := $(CXX) $(CPPFLAGS) $(CXXFLAGS) $(THREAD_LIBS)
+$(FLAGS_STAMP): FORCE
+	@mkdir -p $(BUILD)
+	@echo '$(subst ',,$(FLAGS_TEXT))' > $@.tmp
+	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv -f $@.tmp $@; fi
+FORCE:
+
+$(BUILD)/%.o: %.cpp $(HEADERS) $(FLAGS_STAMP)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD)/tests/differential_test.o: tests/fuzz_core.h
 
-$(CLI): $(BUILD)/apps/orderbook_cli.o $(LIB_OBJ)
-	$(CXX) $(CXXFLAGS) $^ -o $@
+$(CLI): $(BUILD)/apps/orderbook_cli.o $(LIB_OBJ) $(FLAGS_STAMP)
+	$(CXX) $(CXXFLAGS) $(filter %.o,$^) -o $@
 
-$(UNIT): $(BUILD)/tests/unit_tests.o $(LIB_OBJ)
-	$(CXX) $(CXXFLAGS) $^ -o $@
+$(UNIT): $(BUILD)/tests/unit_tests.o $(LIB_OBJ) $(FLAGS_STAMP)
+	$(CXX) $(CXXFLAGS) $(filter %.o,$^) -o $@
 
-$(DIFF): $(BUILD)/tests/differential_test.o $(LIB_OBJ)
-	$(CXX) $(CXXFLAGS) $^ -o $@
+$(DIFF): $(BUILD)/tests/differential_test.o $(LIB_OBJ) $(FLAGS_STAMP)
+	$(CXX) $(CXXFLAGS) $(filter %.o,$^) -o $@
 
-$(ALLOC): $(BUILD)/tests/alloc_failure_test.o $(LIB_OBJ)
-	$(CXX) $(CXXFLAGS) $^ -o $@
+$(ALLOC): $(BUILD)/tests/alloc_failure_test.o $(LIB_OBJ) $(FLAGS_STAMP)
+	$(CXX) $(CXXFLAGS) $(filter %.o,$^) -o $@
 
-$(TORN): $(BUILD)/tests/torn_touch_test.o $(LIB_OBJ)
-	$(CXX) $(CXXFLAGS) $^ -o $@ $(THREAD_LIBS)
+$(TORN): $(BUILD)/tests/torn_touch_test.o $(LIB_OBJ) $(FLAGS_STAMP)
+	$(CXX) $(CXXFLAGS) $(filter %.o,$^) -o $@ $(THREAD_LIBS)
 
-$(PERF): $(BUILD)/tests/perf_one_sided.o $(LIB_OBJ)
-	$(CXX) $(CXXFLAGS) $^ -o $@
+$(PERF): $(BUILD)/tests/perf_one_sided.o $(LIB_OBJ) $(FLAGS_STAMP)
+	$(CXX) $(CXXFLAGS) $(filter %.o,$^) -o $@
 
-$(BENCH): $(BUILD)/bench/benchmark.o $(LIB_OBJ)
-	$(CXX) $(CXXFLAGS) $^ -o $@
+$(BENCH): $(BUILD)/bench/benchmark.o $(LIB_OBJ) $(FLAGS_STAMP)
+	$(CXX) $(CXXFLAGS) $(filter %.o,$^) -o $@
 
 test: $(TESTS) $(BENCH) $(CLI)
 	$(UNIT)
@@ -96,6 +112,7 @@ test: $(TESTS) $(BENCH) $(CLI)
 	$(PERF)
 ifeq ($(CHECK_INVARIANTS),)
 	$(BENCH) $(BENCH_SMOKE_ARGS)
+	$(BENCH) sparse-wide 1 0.01 nolat
 endif
 	bash tests/cli/run_cli_tests.sh $(CLI) tests/cli
 

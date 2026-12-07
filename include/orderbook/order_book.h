@@ -131,9 +131,12 @@ struct BookLevel {
 // Copy/move: OrderBook is move-only. A copy would share nothing with its
 // source but its std::list iterators (orderLocations_ points into the source's
 // lists), so copying is deleted. Moving is fine: element iterators stay valid
-// across a container move. The moves are not noexcept, because on some
-// standard libraries (MSVC) moving a std::list / std::unordered_map allocates
-// a new sentinel node for the moved-from object.
+// across a container move. Move assignment is written by hand so that
+// self-move-assignment (e.g. v[i] = std::move(v[j]) with i == j) leaves the
+// book unchanged: a member-wise default would empty the price maps but keep
+// orderLocations_, leaving it full of dangling list iterators. The moves are
+// not noexcept, because on some standard libraries (MSVC) moving a std::list /
+// std::unordered_map allocates a new sentinel node for the moved-from object.
 //
 // Exception guarantees: cancelOrder, reduceOrder and advanceToNextDay never
 // throw. addLimitOrder/addMarketOrder/modifyOrder validate everything before
@@ -153,7 +156,7 @@ public:
     OrderBook(const OrderBook&) = delete;
     OrderBook& operator=(const OrderBook&) = delete;
     OrderBook(OrderBook&&) = default;
-    OrderBook& operator=(OrderBook&&) = default;
+    OrderBook& operator=(OrderBook&& other);
     ~OrderBook() = default;
 
     // Adds a limit order. It matches immediately against the opposite side
@@ -315,8 +318,10 @@ private:
 
     // Bids sorted highest price first; asks sorted lowest price first.
     // Within a level, std::list preserves FIFO arrival order.
-    std::map<Price, Level, std::greater<Price>> bids_;
-    std::map<Price, Level, std::less<Price>>    asks_;
+    using BidMap = std::map<Price, Level, std::greater<Price>>;
+    using AskMap = std::map<Price, Level, std::less<Price>>;
+    BidMap bids_;
+    AskMap asks_;
     std::unordered_map<OrderId, OrderLocation> orderLocations_;
 
     std::string symbol_;
@@ -338,16 +343,27 @@ private:
 
     void validateNewOrder(OrderId id, Quantity quantity) const;
 
+    // Where an order of `side` at `price` would rest: lower_bound of price in
+    // the own-side map (only the member for that side is set). One tree walk
+    // serves both the overflow pre-check (levelTotal) and the insertion
+    // (restNode); matching only erases opposite-side levels, so the hint
+    // stays valid across it.
+    struct LevelHint {
+        BidMap::iterator bid{};
+        AskMap::iterator ask{};
+    };
+    LevelHint levelHint(Side side, Price price);
     // Total of the SAME-side orders already resting at price (0 if none).
-    Quantity ownSideLevelTotal(Side side, Price price) const;
+    Quantity levelTotal(Side side, Price price, const LevelHint& hint) const;
 
     // Puts the unfilled remainder of an incoming order into the book. Ordered
     // so that a std::bad_alloc never leaves an empty level in a map or an
     // orderLocations_ entry without its order. restNode moves the single
     // element of `node` (the order) into the book without allocating a new
-    // list node; restOrder allocates one first.
-    void restOrder(const Order& order);
-    void restNode(std::list<Order>& node);
+    // list node; restOrder allocates one first. `hint` comes from levelHint
+    // for the order's side and price, and must still be valid.
+    void restOrder(const Order& order, const LevelHint& hint);
+    void restNode(std::list<Order>& node, const LevelHint& hint);
 
     // Would a post-only order on `side` at `price` trade on arrival?
     bool wouldCross(Side side, Price price) const noexcept;

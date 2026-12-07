@@ -41,5 +41,8 @@ prices 95.00-104.99) and is only cross-checked between the engines.
 post-only orders, `modify` and `last`, and is cross-checked the same way.
 `stepd_modify` and `stepd_post_only` are the golden scripts for `modify`,
 `post` and `last`.
+`bf8_last_candidate` reaches the state where the only free id is the last
+one the id picker examines; `bf11_max_order_id_one` checks the smallest
+rejected `--max-order-id`.
 `crlf_input.in` has CRLF line endings and `eof_without_newline.in` has no final
 newline on purpose; `.gitattributes` keeps git from changing them.

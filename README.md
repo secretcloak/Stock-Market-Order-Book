@@ -237,8 +237,10 @@ FillOrKill and a rejected post-only order consume none.
 ## Errors and exception guarantees
 
 **Validation never mutates the book.** Every check runs before anything
-changes, so a call that throws leaves the book, the next sequence number and
-`lastExecution()` exactly as they were.
+changes, so a call that throws a validation error leaves the book, the next
+sequence number and `lastExecution()` exactly as they were. For
+`std::bad_alloc`, see the table below: `FastOrderBook` still gives that strong
+guarantee, `OrderBook` only the basic one.
 
 `addLimitOrder` / `addMarketOrder` check, in this order:
 
@@ -356,6 +358,12 @@ make BUILD=build-dbg CXXFLAGS="-std=c++20 -O0 -g" ...   # another build dir and 
 make test DIFF_ARGS="--seeds 60 --ops 1000"             # a smaller differential run
 ```
 
+The compiler command line (`CXX`, `CPPFLAGS`, `CXXFLAGS`, so also
+`CHECK_INVARIANTS` and `WERROR`) is recorded in `$(BUILD)/.flags`; when it
+changes, everything in that build directory is rebuilt, so switching modes in
+one directory never reuses objects built with other flags. Use a separate
+`BUILD=` directory to keep several configurations built side by side.
+
 **MinGW and sanitizers.** MinGW GCC ships no sanitizer runtimes (no ASan),
 but UBSan in trap mode needs none: any undefined behaviour stops the program
 with an illegal instruction. `make check-ubsan` does exactly that; by hand:
@@ -379,7 +387,10 @@ build/orderbook_cli --help
 a second SYMBOL or a bad `--max-order-id` prints an error and exits with status 2.
 
 Each order gets the next free id, shown as `#id` in the echo. An order the
-engine refuses (`rejected: ...`, e.g. a price outside the ladder) uses no id.
+engine throws on (printed as `rejected: <reason>` with no `order #id` echo,
+e.g. a price outside the ladder) uses no id. A killed FillOrKill order and a
+post-only order that would cross are different: the engine accepted the call,
+so they are echoed with their `#id` (then `rejected -- ...`) and use that id up.
 In `--fast` mode ids run from 1 to N-1 (`--max-order-id N`, default 1,000,000,
 `FastOrderBook`'s id-table size); after the last one the CLI wraps around and
 reuses the ids of orders that are no longer resting, so it keeps working for
@@ -522,7 +533,9 @@ exits with status 3 if the engines' result checksums differ. Workloads: `mix`
 (adds near the touch, cancels, market orders), `churn` (add/cancel without
 trades), `sweep` (orders that take many levels), `fok` (FillOrKill sized
 around the available liquidity), `mix-wide`, `sparse-wide` (a few levels
-scattered over a 10^6-tick ladder) and `onesided-wide`.
+scattered over a 10^6-tick ladder) and `onesided-wide`. On the command line
+the last three can be given either as printed or as `mixwide`, `sparse` and
+`onesided`.
 
 Measured on this repository's development machine: Intel Core i5-7300U
 (2 cores, 2.6 GHz base, laptop), Windows 11, GCC 16.1 (MSYS2 UCRT64),

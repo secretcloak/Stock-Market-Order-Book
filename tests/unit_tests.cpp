@@ -1729,6 +1729,25 @@ void test_reference_move() {
     exerciseMovedBook(dst);
 }
 
+// Review fix: self-move-assignment leaves the book unchanged. The defaulted
+// member-wise move emptied the price maps but kept orderLocations_, whose
+// iterators then dangled (cancelOrder was a use-after-free). Done the way
+// generic code does it, v[i] = std::move(v[j]) with i == j, which also keeps
+// the compiler's -Wself-move quiet.
+void test_reference_self_move() {
+    std::vector<OrderBook> v;
+    v.emplace_back("SELF");
+    fillForMove(v[0]);
+    const size_t i = v.size() - 1;
+    const size_t j = 0;
+    v[i] = std::move(v[j]);
+    OrderBook& b = v[0];
+    CHECK(invariantsHold(b));
+    CHECK(b.symbol() == "SELF" && b.orderCount() == 3);
+    CHECK(b.bestBid() == std::optional<Price>(100) && b.bestAsk() == std::optional<Price>(105));
+    exerciseMovedBook(b); // cancels, reduces, trades and rolls the day through the kept iterators
+}
+
 } // namespace
 
 // ---- invariant checker: corrupt private state, expect the right complaint ----
@@ -1834,6 +1853,10 @@ void test_reference_invariants() {
         CHECK_VIOLATION(b, "R2:");
     });
     withRefBook([](OrderBook& b) {
+        Access::bids(b).begin()->second.orders.front().tif = TimeInForce::FillAndKill;
+        CHECK_VIOLATION(b, "R2: resting order has a tif");
+    });
+    withRefBook([](OrderBook& b) {
         auto& queue = Access::bids(b).begin()->second.orders; // ids 1, 2 at 100
         queue.front().sequence = queue.back().sequence + 1;
         CHECK_VIOLATION(b, "R3:");
@@ -1926,6 +1949,23 @@ void test_fast_invariants() {
         CHECK_VIOLATION(b, "F3: idToSlot_");
     });
     withFastBook([](FastOrderBook& b) {
+        // Swap the sequence numbers of ids 1 and 2 (both at price 0).
+        auto& pool = Access::pool(b);
+        auto& first = pool[static_cast<size_t>(Access::idToSlot(b)[1])].order.sequence;
+        auto& second = pool[static_cast<size_t>(Access::idToSlot(b)[2])].order.sequence;
+        std::swap(first, second);
+        CHECK_VIOLATION(b, "F3: sequence");
+    });
+    withFastBook([&](FastOrderBook& b) {
+        // A live node claiming to sit on another level (-10's).
+        Access::pool(b)[static_cast<size_t>(Access::idToSlot(b)[1])].levelIndex = static_cast<int32_t>(idx(b, -10));
+        CHECK_VIOLATION(b, "F3: node levelIndex");
+    });
+    withFastBook([](FastOrderBook& b) {
+        Access::pool(b)[static_cast<size_t>(Access::idToSlot(b)[1])].order.tif = TimeInForce::FillAndKill;
+        CHECK_VIOLATION(b, "F3: resting order has a tif");
+    });
+    withFastBook([](FastOrderBook& b) {
         Access::activeOrders(b) += 1;
         CHECK_VIOLATION(b, "F4:");
     });
@@ -2016,6 +2056,7 @@ int main() {
     currentEngine = "OrderBook";
     test_reference_price_domain();
     test_reference_move();
+    test_reference_self_move();
 
     currentEngine = "cli_format";
     test_cli_format_ticks();
