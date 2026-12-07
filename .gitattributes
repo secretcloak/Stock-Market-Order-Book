@@ -1,0 +1,8 @@
+# The CLI golden-transcript files are compared byte for byte (apart from CRs),
+# and some inputs have CRLF line endings or no final newline on purpose.
+tests/cli/*.in       -text
+tests/cli/*.args     -text
+tests/cli/*.expected -text
+tests/cli/*.stderr   -text
+tests/cli/*.exit     -text
+*.sh                 text eol=lf

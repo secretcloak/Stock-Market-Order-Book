@@ -1,21 +1,183 @@
 name: CI
 
+# Every push and pull request: the compiler/config matrix with warnings as
+# errors, ASan+UBSan, TSan, libstdc++ debug mode and a benchmark smoke run.
+# Nightly (and on demand): a long differential fuzz over every profile.
 on:
   push:
   pull_request:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: "Nightly fuzz: seeds per profile"
+        required: false
+        default: "20000"
+      ops:
+        description: "Nightly fuzz: operations per seed"
+        required: false
+        default: "5000"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # GCC, Clang and MSVC, Debug and Release, warnings as errors. Debug builds
+  # also re-verify both books after every mutating call
+  # (ORDERBOOK_CHECK_INVARIANTS) and run a smaller differential fuzz (the
+  # unoptimized build with per-call checks is 20x or more slower); the timing
+  # test (label perf) only runs in Release.
   build-and-test:
+    if: github.event_name != 'schedule'
+    name: ${{ matrix.name }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          - { name: "Linux GCC Debug",        os: ubuntu-24.04,   cxx: g++,     config: Debug,   invariants: "ON",  ctest_args: "-LE perf", diff_args: "--seeds 60 --ops 1000" }
+          - { name: "Linux GCC Release",      os: ubuntu-24.04,   cxx: g++,     config: Release, invariants: "OFF", ctest_args: "", diff_args: "" }
+          - { name: "Linux Clang Debug",      os: ubuntu-24.04,   cxx: clang++, config: Debug,   invariants: "ON",  ctest_args: "-LE perf", diff_args: "--seeds 60 --ops 1000" }
+          - { name: "Linux Clang Release",    os: ubuntu-24.04,   cxx: clang++, config: Release, invariants: "OFF", ctest_args: "", diff_args: "" }
+          - { name: "macOS AppleClang Release", os: macos-latest, cxx: clang++, config: Release, invariants: "OFF", ctest_args: "", diff_args: "" }
+          - { name: "Windows MSVC Debug",     os: windows-latest, cxx: "",      config: Debug,   invariants: "ON",  ctest_args: "-LE perf", diff_args: "--seeds 60 --ops 1000" }
+          - { name: "Windows MSVC Release",   os: windows-latest, cxx: "",      config: Release, invariants: "OFF", ctest_args: "", diff_args: "" }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+        shell: bash
+        run: |
+          args=(-S . -B build
+                -DCMAKE_BUILD_TYPE=${{ matrix.config }}
+                -DORDERBOOK_WERROR=ON
+                -DORDERBOOK_CHECK_INVARIANTS=${{ matrix.invariants }}
+                "-DORDERBOOK_DIFF_ARGS=${{ matrix.diff_args }}")
+          if [ -n "${{ matrix.cxx }}" ]; then args+=(-DCMAKE_CXX_COMPILER=${{ matrix.cxx }}); fi
+          cmake "${args[@]}"
       - name: Build
-        run: cmake --build build --config Release
+        run: cmake --build build --config ${{ matrix.config }} --parallel 4
       - name: Test
-        run: ctest --test-dir build -C Release --output-on-failure
+        run: ctest --test-dir build -C ${{ matrix.config }} --output-on-failure ${{ matrix.ctest_args }}
+
+  # Clang sanitizers with the per-call invariant checks. ASan+UBSan runs the
+  # whole suite; TSan runs the published-touch concurrency test (a reader
+  # thread polling publishedTouch() while the owner mutates the book) and the
+  # unit tests.
+  sanitizers:
+    if: github.event_name != 'schedule'
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: "ASan+UBSan (Clang)"
+            sanitize: "address,undefined"
+            build_args: ""
+            ctest_args: ""
+          - name: "TSan (Clang)"
+            sanitize: "thread"
+            build_args: "--target torn_touch_test unit_tests"
+            ctest_args: "-R '^(torn_touch|unit_tests)$'"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      ASAN_OPTIONS: "abort_on_error=1:detect_leaks=1:detect_stack_use_after_return=1:strict_init_order=1"
+      UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+      TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1"
+    steps:
+      - uses: actions/checkout@v4
+      # Recent runner kernels randomize mmap more than some sanitizer
+      # runtimes accept.
+      - name: Limit ASLR entropy for the sanitizers
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_COMPILER=clang++
+          -DORDERBOOK_WERROR=ON -DORDERBOOK_CHECK_INVARIANTS=ON
+          -DORDERBOOK_SANITIZE=${{ matrix.sanitize }}
+      - name: Build
+        run: cmake --build build --parallel 4 ${{ matrix.build_args }}
+      - name: Test
+        run: ctest --test-dir build --output-on-failure ${{ matrix.ctest_args }}
+
+  # libstdc++ debug mode: checked iterators and containers (catches, e.g.,
+  # iterators shared between copies of a book) plus the invariant checks.
+  libstdcxx-debug:
+    if: github.event_name != 'schedule'
+    name: "libstdc++ debug mode (GCC)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=g++
+          "-DCMAKE_CXX_FLAGS=-D_GLIBCXX_DEBUG -D_GLIBCXX_ASSERTIONS"
+          -DORDERBOOK_WERROR=ON -DORDERBOOK_CHECK_INVARIANTS=ON
+          "-DORDERBOOK_DIFF_ARGS=--seeds 60 --ops 1000"
+      - name: Build
+        run: cmake --build build --parallel 4
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -LE perf
+
+  # Short benchmark run on an optimized build. Timing is not asserted; the run
+  # fails if the two engines' result checksums differ on any workload.
+  bench-smoke:
+    if: github.event_name != 'schedule'
+    name: "Benchmark smoke (GCC Release)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++
+          -DORDERBOOK_WERROR=ON -DBUILD_TESTING=OFF
+      - name: Build
+        run: cmake --build build --parallel 4 --target benchmark
+      - name: Run
+        run: ./build/benchmark all 1 0.05 nolat
+
+  # Nightly long fuzz: every profile in its own job, many seeds, and a
+  # different seed range each run (the run number picks the start). Each job
+  # stops starting new seeds after 4 hours, so a slow profile cannot starve
+  # the others. A failure prints a replay line; the full log is uploaded.
+  nightly-fuzz:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    name: "Nightly fuzz (${{ matrix.profile }})"
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [wide, narrow, edge, tiny, churn, deep, bigqty, wideladder]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      SEEDS: ${{ inputs.seeds || '20000' }}
+      OPS: ${{ inputs.ops || '5000' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++
+          -DORDERBOOK_WERROR=ON -DORDERBOOK_BENCH=OFF
+      - name: Build
+        run: cmake --build build --parallel 4 --target differential_test
+      - name: Fuzz
+        run: |
+          set -o pipefail
+          start=$(( ${{ github.run_number }} * 1000003 ))
+          echo "profile=${{ matrix.profile }} seeds=$SEEDS ops=$OPS start=$start"
+          ./build/differential_test --profile ${{ matrix.profile }} --seeds "$SEEDS" --ops "$OPS" \
+            --start "$start" --time-budget 14400 2>&1 | tee fuzz.log
+      - name: Upload the fuzz log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-log-${{ matrix.profile }}-${{ github.run_number }}
+          path: fuzz.log

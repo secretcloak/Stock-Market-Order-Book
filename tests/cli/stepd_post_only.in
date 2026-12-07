@@ -1,0 +1,30 @@
+sell 101.00 10
+buy 99.00 10
+buy 101.00 5 post
+last
+orders
+buy 100.99 5 gtc post
+sell 99.00 3 post
+sell 99.01 3 gfd post
+sell 103.00 3 gfd post
+orders
+last
+buy 100.00 5 fak post
+buy 100.00 5 fok post
+buy 100.00 5 POST
+buy 100.00 5 post gtc
+buy 100.00 post
+modify 4 101.00 5
+last
+orders
+modify 4 100.50 9
+orders
+buy 102.00 30 fok
+last
+buy 102.00 15 fak
+last
+market sell 50
+last
+advanceday
+orders
+quit

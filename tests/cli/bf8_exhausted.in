@@ -1,0 +1,12 @@
+buy 1.00 1
+buy 1.01 1
+buy 1.02 1
+buy 1.03 1
+buy 1.04 1
+market sell 1
+cancel 2
+buy 1.05 1
+sell 2.00 1 fak
+sell 1.05 1
+buy 1.06 1
+orders

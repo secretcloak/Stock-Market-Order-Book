@@ -1,0 +1,14 @@
+usage: orderbook_cli [--fast | --classic] [--max-order-id N] [SYMBOL]
+       orderbook_cli --help
+
+  --fast             array-ladder FastOrderBook (the default); prices
+                     $0.01-$9,999.99
+  --classic          std::map-based OrderBook; any price
+  --max-order-id N   --fast only: order ids run 1..N-1 (2 <= N <= 100000000,
+                     default 1000000); when they run out, ids of orders
+                     that are no longer resting are reused
+  -h, --help         show this message and exit
+  SYMBOL             name shown above the book (default DEMO)
+
+Commands are read from standard input, one per line; type 'help' in
+the program for the list. Set NO_COLOR to turn colours off.
