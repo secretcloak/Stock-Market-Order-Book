@@ -1,0 +1,37 @@
+help
+book
+trades
+orders
+buy 100.50 25
+buy 100.50 10 gfd
+buy 99.75 40 GTC
+sell 101.00 15
+sell 101.25 30 gfd
+sell 102 5
+orders
+orders 1
+sell 100.50 30 fak
+sell 99.00 100 fok
+buy 101.25 50 fok
+buy 101.25 45 fok
+market sell 10
+market buy 1000
+reduce 3 20
+reduce 3 20
+cancel 3
+cancel 3
+buy 100.00 5 ioc
+sell 100.00 5 gfd
+advanceday
+advanceday
+book 1
+trades 2
+trades
+market hold 5
+market buy 0
+buy 100.123 1
+buy abc 1
+buy 100.00 0
+buy 100.00 1 day
+frobnicate 1
+exit
