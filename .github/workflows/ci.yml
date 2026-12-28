@@ -1,10 +1,11 @@
 name: CI
 
-# Every push and pull request: the compiler/config matrix with warnings as
+# Every pull request and every push to main: the compiler/config matrix with warnings as
 # errors, ASan+UBSan, TSan, libstdc++ debug mode and a benchmark smoke run.
 # Nightly (and on demand): a long differential fuzz over every profile.
 on:
   push:
+    branches: [main]
   pull_request:
   schedule:
     - cron: "23 3 * * *"

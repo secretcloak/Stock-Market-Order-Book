@@ -91,6 +91,7 @@ if(BUILD_TESTING)
     add_executable(alloc_failure_test tests/alloc_failure_test.cpp)
     target_link_libraries(alloc_failure_test PRIVATE orderbook orderbook_warnings)
     add_test(NAME alloc_failure_test COMMAND alloc_failure_test)
+    set_tests_properties(alloc_failure_test PROPERTIES TIMEOUT 300)
 
     # A reader thread must never see a torn (crossed or never-existing)
     # published touch. Also meant to run under ThreadSanitizer.
