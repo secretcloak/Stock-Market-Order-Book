@@ -43,6 +43,10 @@
 #include <type_traits>
 #include <vector>
 
+#if defined(_MSC_VER) && defined(_DEBUG)
+#include <crtdbg.h>
+#endif
+
 // ---- the counting / failing allocator ---------------------------------------
 
 namespace alloc {
@@ -52,11 +56,24 @@ std::size_t bigCount = 0;   // of those, larger than 1 KB
 std::size_t atLeast = 0;    // of those, at least `atLeastSize` bytes
 std::size_t atLeastSize = 0;
 std::size_t lastSize = 0;
-std::size_t failAt = 0;     // 0 = disarmed; otherwise throw on allocation number failAt
+std::size_t injectable = 0; // of those, the ones a failure may be injected into
+std::size_t failAt = 0;     // 0 = disarmed; otherwise throw on injectable allocation number failAt
 bool fired = false;
 
+// MSVC's checked-iterator debug mode allocates a "container proxy" inside
+// container constructors that are declared noexcept (std::vector's default and
+// move constructors, for example). A bad_alloc there ends in std::terminate
+// inside the standard library, whatever the engine does, so failures are not
+// injected into allocations of that size. Every other allocation still fails
+// once, and every other configuration injects into all of them.
+#if defined(_MSC_VER) && defined(_ITERATOR_DEBUG_LEVEL) && _ITERATOR_DEBUG_LEVEL > 0
+constexpr bool canFail(std::size_t n) { return n != sizeof(std::_Container_proxy); }
+#else
+constexpr bool canFail(std::size_t) { return true; }
+#endif
+
 void reset() {
-    count = bigCount = atLeast = lastSize = 0;
+    injectable = count = bigCount = atLeast = lastSize = 0;
     fired = false;
 }
 void arm(std::size_t n) {
@@ -70,7 +87,8 @@ void* allocate(std::size_t n) {
     if (n > 1024) ++bigCount;
     if (atLeastSize != 0 && n >= atLeastSize) ++atLeast;
     lastSize = n;
-    if (failAt != 0 && count == failAt) {
+    if (canFail(n)) ++injectable;
+    if (failAt != 0 && canFail(n) && injectable == failAt) {
         fired = true;
         throw std::bad_alloc();
     }
@@ -522,6 +540,15 @@ void test_depth_allocates_exactly_what_it_returns() {
 } // namespace
 
 int main() {
+#if defined(_MSC_VER) && defined(_DEBUG)
+    // Report a debug-runtime failure on stderr and exit. The default is a
+    // dialog box, which hangs forever on a machine nobody is looking at.
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+    for (int kind : {_CRT_WARN, _CRT_ERROR, _CRT_ASSERT}) {
+        _CrtSetReportMode(kind, _CRTDBG_MODE_FILE);
+        _CrtSetReportFile(kind, _CRTDBG_FILE_STDERR);
+    }
+#endif
     context = "OrderBook";
     runScenarios<OrderBook>();
     test_removals_do_not_allocate<OrderBook>();

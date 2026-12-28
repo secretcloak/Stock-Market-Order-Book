@@ -76,8 +76,10 @@ using Clock = std::chrono::steady_clock;
 namespace {
 
 enum class K : uint8_t { Add, Market, Cancel, Reduce, NumKinds };
+#ifdef ORDERBOOK_BENCH_HAVE_TSC // only the latency report uses these
 const char* const kKindName[] = {"add", "market", "cancel", "reduce"};
 constexpr size_t kMaxTags = 4;
+#endif
 
 struct Op {
     K           kind;
@@ -427,6 +429,7 @@ struct Fast {
     static constexpr const char* name = "FastOrderBook";
 };
 
+#ifdef ORDERBOOK_BENCH_HAVE_TSC
 double percentile(std::vector<double>& v, double p) {
     if (v.empty()) return 0;
     const size_t k = std::min(v.size() - 1, static_cast<size_t>(p / 100.0 * static_cast<double>(v.size() - 1) + 0.5));
@@ -434,7 +437,6 @@ double percentile(std::vector<double>& v, double p) {
     return v[k];
 }
 
-#ifdef ORDERBOOK_BENCH_HAVE_TSC
 inline uint64_t tsc() {
     unsigned aux = 0;
     return __rdtscp(&aux);
